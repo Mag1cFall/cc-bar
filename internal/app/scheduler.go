@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/cc-bar/internal/model"
+	"github.com/Mag1cFall/cc-bar/internal/network"
 	"github.com/Mag1cFall/cc-bar/internal/providers"
 	"github.com/Mag1cFall/cc-bar/internal/usage"
 	"github.com/fsnotify/fsnotify"
@@ -56,6 +57,7 @@ func (service *Service) schedule() {
 	lastPrices := time.Time{}
 	lastNetworkCheck := time.Now()
 	previousNetwork := networkState()
+	previousProxy, _ := network.ReadProxySettings()
 	for {
 		select {
 		case <-service.ctx.Done():
@@ -80,6 +82,10 @@ func (service *Service) schedule() {
 					lastQuota = time.Time{}
 				}
 				previousNetwork = currentNetwork
+				if proxy, err := network.ReadProxySettings(); err == nil && proxy != previousProxy {
+					previousProxy = proxy
+					lastQuota = time.Time{}
+				}
 			}
 			if now.Sub(lastQuota) >= quotaInterval {
 				lastQuota = now
