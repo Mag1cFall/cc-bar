@@ -17,6 +17,8 @@ import (
 const cursorUsageURL = "https://cursor.com/api/dashboard/get-filtered-usage-events"
 const cursorPageSize = 1000
 
+var cursorClient = network.NewClient(30 * time.Second)
+
 // CursorHTTPError 保留远端响应状态供调度器识别登录和限流
 type CursorHTTPError struct{ Status int }
 
@@ -278,7 +280,7 @@ func (store *Store) RefreshCursor(ctx context.Context, account model.Credential,
 		store.statusMu.Unlock()
 		store.changed()
 	}()
-	rows, err := fetchCursor(ctx, network.NewClient(30*time.Second), cursorUsageURL, account, from, to)
+	rows, err := fetchCursor(ctx, cursorClient, cursorUsageURL, account, from, to)
 	if err != nil {
 		if status, ok := err.(CursorHTTPError); ok && status.Status == 429 {
 			store.cursorBackoff = time.Now().Add(10 * time.Minute)
