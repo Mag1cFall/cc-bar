@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // TestWindowsPAC 通过真实 WinHTTP 解析本机 PAC，验证代理顺序、协议和脚本错误
@@ -23,7 +25,7 @@ func TestWindowsPAC(t *testing.T) {
 			io.WriteString(w, `function FindProxyForURL(url, host) {
 				if (host === "http.test") return "PROXY 127.0.0.1:7890; DIRECT";
 				if (host === "tls.test") return "HTTPS secure.test:8443";
-				if (host === "socks.test") return "SOCKS5 127.0.0.1:1080; PROXY fallback.test:8080";
+				if (host === "socks.test") return "SOCKS 127.0.0.1:1080; PROXY fallback.test:8080";
 				return "DIRECT";
 			}`)
 		}
@@ -42,6 +44,17 @@ func TestWindowsPAC(t *testing.T) {
 		if err != nil || proxy == nil && tc.want != "" || proxy != nil && proxy.String() != tc.want {
 			t.Fatalf("%s %s: 代理 %v，期望 %q，错误 %v", tc.script, tc.host, proxy, tc.want, err)
 		}
+	}
+}
+
+// TestWindows10SOCKS5 复现 Windows 10 对 PAC 中 SOCKS5 和后续 HTTP 代理的原生解析结果
+func TestWindows10SOCKS5(t *testing.T) {
+	proxy, err := selectProxy([]proxyEntry{
+		{proxy: 1, scheme: 4, host: windows.StringToUTF16Ptr("5 127.0.0.1"), port: 1080},
+		{proxy: 1, scheme: 1, host: windows.StringToUTF16Ptr("fallback.test"), port: 8080},
+	})
+	if err != nil || proxy == nil || proxy.String() != "socks5://127.0.0.1:1080" {
+		t.Fatalf("SOCKS5 首选项丢失: %v, %v", proxy, err)
 	}
 }
 
