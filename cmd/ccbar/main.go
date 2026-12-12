@@ -12,7 +12,7 @@ import (
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
-var version = "0.1.6"
+var version = "0.1.7"
 
 func main() {
 	if err := run(); err != nil {
