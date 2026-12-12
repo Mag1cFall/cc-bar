@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/cc-bar/internal/model"
+	"github.com/Mag1cFall/cc-bar/internal/network"
 )
 
 const cursorUsageURL = "https://cursor.com/api/dashboard/get-filtered-usage-events"
@@ -277,7 +278,7 @@ func (store *Store) RefreshCursor(ctx context.Context, account model.Credential,
 		store.statusMu.Unlock()
 		store.changed()
 	}()
-	rows, err := fetchCursor(ctx, &http.Client{Timeout: 30 * time.Second}, cursorUsageURL, account, from, to)
+	rows, err := fetchCursor(ctx, network.NewClient(30*time.Second), cursorUsageURL, account, from, to)
 	if err != nil {
 		if status, ok := err.(CursorHTTPError); ok && status.Status == 429 {
 			store.cursorBackoff = time.Now().Add(10 * time.Minute)

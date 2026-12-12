@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/cc-bar/internal/model"
+	"github.com/Mag1cFall/cc-bar/internal/network"
 )
 
 // Error 保存可识别的额度错误而不泄露服务凭据
@@ -34,8 +35,8 @@ func (failure *Error) IsAuthFailure() bool {
 	return failure.Kind == "authentication" || failure.StatusCode == 401 && failure.Kind != "proxy"
 }
 
-// HTTPClient 复用连接并保留系统代理
-var HTTPClient = &http.Client{Timeout: 30 * time.Second}
+// HTTPClient 用于额度、账号授权和服务状态请求
+var HTTPClient = network.NewClient(30 * time.Second)
 
 // requestJSON 统一处理请求、限流和受代理影响的响应
 func requestJSON(ctx context.Context, method, url string, credential *model.Credential, body []byte, headers map[string]string) (object, error) {

@@ -82,6 +82,7 @@ CCBar 的设置、数据库和运行日志保存在 `%LOCALAPPDATA%\CCBar`。设
 | 账号提示重新登录 | 在账号页面重新登录 |
 | 统计列表为空 | 确认会话已产生，启用该数据来源并运行扫描 |
 | 额度刷新受限 | 等服务限制时间结束，CCBar 会自动重试 |
+| 仅开启系统代理时如何联网 | CCBar 跟随 Windows 系统代理和例外规则，无需开启 TUN。对应协议的 `HTTPS_PROXY` 或 `HTTP_PROXY` 优先，`NO_PROXY` 指定的地址直连 |
 | 切换后旧终端仍使用原账号 | 新开终端，或在账号页面点击「启动」 |
 | 长会话前面的命令或子代理不显示 | Desktop 重启后只加载每个会话最后 50 MB 的记录 |
 | 需要反馈问题 | 提供系统与应用版本、复现步骤，以及设置页导出的诊断包 |
@@ -183,6 +184,7 @@ cc-bar/
 │   │   ├── credits.go            Codex 重置次数管理
 │   │   ├── accounts_test.go      账号隔离与历史共享检查
 │   │   └── oauth_test.go         自动授权、取消与 Desktop 会话检查
+│   ├── network/                  共享 HTTP 连接池和 Windows 系统代理
 │   ├── providers/                凭据发现与服务接口
 │   │   ├── credentials.go        本机登录凭据读取
 │   │   ├── client.go             额度请求与服务状态查询

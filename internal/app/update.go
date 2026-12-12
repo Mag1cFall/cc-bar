@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Mag1cFall/cc-bar/internal/network"
 	"golang.org/x/sys/windows"
 )
 
@@ -27,6 +28,7 @@ const maximumUpdateSize = 512 << 20
 
 var updateInstallGate sync.Mutex
 var updateStartupError string
+var updateClient = network.NewClient(0)
 
 // ReleaseUpdate 表示自有 Windows 仓库的最新正式版本
 type ReleaseUpdate struct {
@@ -70,7 +72,7 @@ func findUpdate(ctx context.Context, current string) (ReleaseUpdate, string, err
 	request.Header.Set("Accept", "application/vnd.github+json")
 	request.Header.Set("User-Agent", "CCBar/"+current)
 	request.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	response, err := http.DefaultClient.Do(request)
+	response, err := updateClient.Do(request)
 	if err != nil {
 		return result, "", fmt.Errorf("检查更新: %w", err)
 	}
@@ -214,7 +216,7 @@ func downloadUpdate(ctx context.Context, address, destination string, expectedSi
 	if err != nil {
 		return err
 	}
-	response, err := http.DefaultClient.Do(request)
+	response, err := updateClient.Do(request)
 	if err != nil {
 		return fmt.Errorf("下载更新: %w", err)
 	}

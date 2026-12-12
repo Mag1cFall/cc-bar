@@ -62,7 +62,7 @@ jobs:
             $env:GOARCH = $target.Architecture
             go build -mod=readonly -trimpath -tags production -ldflags "-s -w -H windowsgui -X main.version=$version" -o "dist/$($target.Filename)" ./cmd/ccbar
             if ($target.Architecture -eq 'amd64') {
-              go test ./internal/app ./internal/accounts ./internal/browser ./internal/desktop ./internal/providers ./internal/usage ./internal/history
+              go test ./internal/...
             }
           }
           $env:GOARCH = 'amd64'

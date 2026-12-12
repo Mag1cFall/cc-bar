@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/cc-bar/internal/model"
+	"github.com/Mag1cFall/cc-bar/internal/network"
 )
 
 // Price 保存每百万令牌的四类单价并沿用既有价格缓存格式
@@ -286,7 +287,7 @@ func (pricing *Pricing) Version() uint64 {
 
 // NewPricing 加载现有价格缓存并保留历史价格规则
 func NewPricing(dataDir string) *Pricing {
-	pricing := &Pricing{path: filepath.Join(dataDir, "pricing-catalog.json"), client: &http.Client{Timeout: 25 * time.Second}}
+	pricing := &Pricing{path: filepath.Join(dataDir, "pricing-catalog.json"), client: network.NewClient(25 * time.Second)}
 	if data, err := os.ReadFile(pricing.path); err == nil {
 		_ = json.Unmarshal(data, &pricing.active)
 	}
