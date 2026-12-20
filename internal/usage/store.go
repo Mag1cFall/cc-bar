@@ -822,7 +822,7 @@ func (store *Store) RefreshPricingIfNeeded(ctx context.Context) error {
 	canReprice := false
 	for _, c := range combos {
 		name, speed := store.resolveDict(ctx, store.db, c.modelID, c.speedID, modelNames, speedNames)
-		if speed == "unknown" || name == "codex-auto-review" {
+		if speed == "unknown" {
 			continue
 		}
 		if store.pricing.canPrice(c.app, name, speed, now) {

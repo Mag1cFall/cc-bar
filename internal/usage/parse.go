@@ -313,13 +313,13 @@ func (store *Store) parseCodexLine(line []byte, path string, offset int64, state
 				switch strings.ToLower(settings.ServiceTier) {
 				case "priority", "fast":
 					state.Speed = "fast"
-				case "default":
+				case "", "default", "standard":
 					state.Speed = "standard"
 				default:
 					state.Speed = "unknown"
 				}
 			} else {
-				state.Speed = "unknown"
+				state.Speed = "standard"
 			}
 		case "token_count":
 			if rec.Payload.Info == nil || rec.Payload.Info.LastTokenUsage == nil || state.Session == "" {

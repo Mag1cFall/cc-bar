@@ -121,8 +121,10 @@ var timedStandard = map[string][]pricePeriod{
 }
 
 var timedCodexFast = map[string][]pricePeriod{
-	"gpt-5.6":     gpt56SolFastPeriods,
-	"gpt-5.6-sol": gpt56SolFastPeriods,
+	"gpt-5.6":       gpt56SolFastPeriods,
+	"gpt-5.6-sol":   gpt56SolFastPeriods,
+	"gpt-5.6-terra": {{to: utc(2026, 7, 30, 0), price: Price{5, 30, .5, 6.25}}},
+	"gpt-5.6-luna":  {{to: utc(2026, 7, 30, 0), price: Price{2, 12, .2, 2.5}}},
 }
 
 var contextTiers = map[string]contextTier{
@@ -154,7 +156,6 @@ var builtin = map[string]Price{
 	"gpt-6.1-sol": {2, 10, .1, 2.5}, "gpt-6.1-terra": {1, 5, .05, 1.25},
 	"gpt-6-astra": {10, 50, 1, 12.5}, "gpt-6-sol": {2, 10, .2, 2.5}, "gpt-6-luna": {.1, .5, .01, .125}, "gpt-6-cyber": {20, 100, 2, 25},
 	"gpt-5.6": {5, 30, .5, 6.25}, "gpt-5.6-sol": {5, 30, .5, 6.25}, "gpt-5.6-terra": {2, 12, .2, 2.5}, "gpt-5.6-luna": {.2, 1.2, .02, .25}, "gpt-5.6-cyber": {12.5, 75, 1.25, 15.625},
-	"gpt-daybreak-blue-latest": {4, 20, .4, 5}, "daybreak-blue-latest": {4, 20, .4, 5},
 	"gpt-daybreak-red-latest": {12.5, 75, 1.25, 15.625}, "daybreak-red-latest": {12.5, 75, 1.25, 15.625},
 	"gpt-5.5": {5, 30, .5, 0}, "gpt-5.5-codex": {5, 30, .5, 0}, "gpt-5.5-pro": {30, 180, 0, 0}, "gpt-5.4-pro": {30, 180, 0, 0},
 	"gpt-5.4": {2.5, 15, .25, 0}, "gpt-5.4-codex": {2.5, 15, .25, 0}, "gpt-5.4-mini": {.75, 4.5, .075, 0}, "gpt-5.4-nano": {.2, 1.25, .02, 0},
@@ -163,6 +164,7 @@ var builtin = map[string]Price{
 	"gpt-5-mini": {.25, 2, .025, 0}, "gpt-5.1-codex-mini": {.25, 2, .025, 0}, "gpt-5-nano": {.05, .4, .005, 0}, "gpt-5-pro": {15, 120, 0, 0}, "codex-mini-latest": {1.5, 6, .375, 0},
 	"gpt-4.1": {2, 8, .5, 0}, "gpt-4.1-mini": {.4, 1.6, .1, 0}, "gpt-4o": {2.5, 10, 1.25, 0}, "gpt-4o-mini": {.15, .6, .075, 0},
 	"o3": {2, 8, .5, 0}, "o3-pro": {20, 80, 0, 0}, "o1": {15, 60, 7.5, 0}, "o1-mini": {1.1, 4.4, .55, 0}, "o3-mini": {1.1, 4.4, .55, 0}, "o4-mini": {1.1, 4.4, .275, 0},
+	"gemini-helium": {1.5, 7.5, .075, 0},
 	"gemini-4-neon": {3, 15, .15, 0}, "gemini-4-carbon": {4, 20, .2, 0}, "gemini-4-argon": {4, 20, .2, 0}, "gemini-4-argon-build": {4, 20, .2, 0}, "gemini-4-hydrogen": {1.5, 7.5, .075, 0},
 	"gemini-3.8-flash": {1.5, 7.5, .15, 0}, "gemini-3.7-flash": {1.5, 7.5, .15, 0}, "gemini-3.6-flash": {1.5, 7.5, .15, 0},
 	"gemini-3.5-flash": {1.5, 9, .15, 0}, "gemini-3.5-flash-lite": {.3, 2.5, .03, 0}, "gemini-3.1-flash-lite": {.25, 1.5, .025, 0},
@@ -170,7 +172,8 @@ var builtin = map[string]Price{
 	"gemini-2.5-pro": {1.25, 10, .125, 0}, "gemini-2.5-flash": {.3, 2.5, .03, 0}, "gemini-2.5-flash-lite": {.1, .4, .01, 0},
 	"composer-2.5": {.5, 2.5, .2, 0}, "cursor-composer-2-5": {.5, 2.5, .2, 0}, "composer-2.5-fast": {3, 15, .5, 0},
 	"grok-4-7": {2, 6, .5, 0}, "grok-4.7": {2, 6, .5, 0}, "grok-4-6": {2, 6, .5, 0}, "grok-4.6": {2, 6, .5, 0}, "grok-4-5": {2, 6, .3, 0}, "grok-4.5": {2, 6, .3, 0},
-	"gpt-oss-120b": {.15, .6, .075, 0},
+	"swe-2-max":       {3, 15, .3, 0},
+	"gpt-oss-120b":    {.15, .6, .075, 0},
 	"deepseek-v4-pro": {1.32, 3.96, .044, 0}, "deepseek-flash": {.3, 1.2, .006, 0}, "deepseek-v4.1-flash": {.3, 1.2, .006, 0}, "deepseek-v4-flash": {.3, 1.2, .006, 0}, "deepseek-v4-flash-vision-exp": {.3, 1.2, .006, 0},
 	"deepseek-v3.2": {.28, .42, .028, 0}, "deepseek-chat": {.28, .42, .028, 0}, "deepseek-reasoner": {.28, .42, .028, 0},
 	"deepseek-v3.1": {.55, 1.67, .055, 0}, "deepseek-v3": {.28, 1.11, .028, 0},
@@ -250,6 +253,56 @@ func NormalizeModel(name string) string {
 		name = name[:at]
 	}
 	return stripDateSuffix(name)
+}
+
+// billingModel 只在计价时解析中转命名空间、推理档位和模型别名
+func billingModel(app model.UsageApp, label, speed string) (model.UsageApp, string, string) {
+	slash := strings.LastIndexByte(label, '/')
+	name := label[slash+1:]
+	if i := strings.LastIndex(name, "::"); i >= 0 {
+		name = name[i+2:]
+	}
+	name = NormalizeModel(name)
+	if i := strings.LastIndexByte(name, '('); i >= 0 {
+		switch name[i:] {
+		case "(low)", "(medium)", "(high)", "(xhigh)", "(max)":
+			name = name[:i]
+		}
+	}
+	if strings.HasPrefix(name, "kiro-gpt-") {
+		name = strings.TrimPrefix(name, "kiro-")
+	}
+	switch {
+	case name == "gpt-daybreak-blue-latest" || name == "daybreak-blue-latest":
+		name = "gpt-5.6-sol"
+	case strings.HasPrefix(name, "claude-"):
+		name = strings.Replace(name, "-4.", "-4-", 1)
+	case app == model.UsageOpencode && strings.HasPrefix(name, "gpt-") &&
+		(strings.HasSuffix(name, "-fast") || slash >= 0 && strings.HasSuffix(strings.ToLower(label[:slash]), "-fast")):
+		name = strings.TrimSuffix(name, "-fast")
+		if speed == "standard" {
+			speed = "fast"
+		}
+	}
+	switch Provider(app, name) {
+	case "OpenAI":
+		app = model.UsageCodex
+	case "Anthropic":
+		app = model.UsageClaude
+	}
+	return app, name, speed
+}
+
+// freeOpenCodeModel 按渠道区分免费版本与同名付费模型
+func freeOpenCodeModel(label string, at time.Time) bool {
+	provider, name, _ := strings.Cut(strings.ToLower(label), "/")
+	switch provider {
+	case "opencode":
+		return strings.HasSuffix(name, "-free") || name == "gpt-5-nano" && at.Before(utc(2026, 5, 7, 0))
+	case "nvidia":
+		return name == "minimaxai/minimax-m2.5" || name == "z-ai/glm5"
+	}
+	return name == "stealth/ox-alpha"
 }
 
 type priceSource struct {
@@ -337,6 +390,21 @@ func (pricing *Pricing) rate(name string, app model.UsageApp, speed string) (Pri
 
 func (pricing *Pricing) resolveStandard(name string, app model.UsageApp, at time.Time, inputTotal int64) (Price, bool) {
 	base := stripVariantSuffix(name)
+	switch base {
+	case "codex-auto-review":
+		base = "gpt-5.6-luna"
+		if at.Before(utc(2026, 7, 30, 0)) {
+			base = "gpt-5.4"
+		}
+	case "gemini-4-helium":
+		base = "gemini-helium"
+	case "gemini-4-neon-a", "gemini-4-neon-d", "gemini-4-neon-control":
+		base = "gemini-4-neon"
+	case "gemini-4-hydrogen-a":
+		base = "gemini-4-hydrogen"
+	case "gemini-3.8-flash-build":
+		base = "gemini-3.8-flash"
+	}
 	for _, key := range []string{name, base} {
 		if key == "" {
 			continue
@@ -388,19 +456,15 @@ func (pricing *Pricing) CostBreakdown(row model.UsageRow) *model.CostBreakdown {
 	if row.ReportedCosts != nil {
 		return row.ReportedCosts
 	}
-	if row.App == model.UsagePi || row.App == model.UsageOmp || row.App == model.UsageAntigravity {
-		switch Provider(row.App, row.Model) {
-		case "OpenAI":
-			row.App = model.UsageCodex
-		case "Anthropic":
-			row.App = model.UsageClaude
-		}
-	}
-	name := NormalizeModel(row.Model)
 	at := row.Time
 	if at.IsZero() {
 		at = time.Now()
 	}
+	if row.App == model.UsageOpencode && row.Speed == "standard" && freeOpenCodeModel(row.Model, at) {
+		return &model.CostBreakdown{}
+	}
+	var name string
+	row.App, name, row.Speed = billingModel(row.App, row.Model, row.Speed)
 	inputTotal := row.Input + row.CacheRead + row.CacheWrite
 	var price Price
 	var found bool
@@ -458,15 +522,7 @@ func (pricing *Pricing) Cost(row model.UsageRow) *float64 {
 
 // BillingEquivalentMultiplier 返回账号额度的快速档位倍率
 func BillingEquivalentMultiplier(app model.UsageApp, name string) *float64 {
-	if app == model.UsagePi || app == model.UsageOmp || app == model.UsageAntigravity {
-		switch Provider(app, name) {
-		case "OpenAI":
-			app = model.UsageCodex
-		case "Anthropic":
-			app = model.UsageClaude
-		}
-	}
-	name = NormalizeModel(name)
+	app, name, _ = billingModel(app, name, "fast")
 	var multiplier float64
 	if app == model.UsageCodex {
 		switch name {

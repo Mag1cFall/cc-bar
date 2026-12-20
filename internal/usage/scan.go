@@ -533,12 +533,7 @@ func (store *Store) repriceMissing(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
-	type pendingRow struct {
-		id     int64
-		convID int64
-		row    model.UsageRow
-	}
-	pending := []pendingRow{}
+	var updates []costUpdate
 	for _, c := range eligible {
 		qRows, qErr := store.db.QueryContext(ctx, `SELECT id,conv_id,time,input,output,cache_read,cache_write,cache_write_1h
  FROM usage WHERE cost IS NULL AND app<>2 AND app=? AND speed_id=? AND model_id=?`, c.app, c.speedID, c.modelID)
@@ -546,19 +541,15 @@ func (store *Store) repriceMissing(ctx context.Context) (bool, error) {
 			return false, qErr
 		}
 		for qRows.Next() {
-			var p pendingRow
-			var ms int64
-			if err = qRows.Scan(&p.id, &p.convID, &ms, &p.row.Input, &p.row.Output, &p.row.CacheRead, &p.row.CacheWrite, &p.row.CacheWrite1h); err != nil {
+			var id, convID, ms int64
+			row := model.UsageRow{App: c.app, Model: c.model, Speed: c.speed}
+			if err = qRows.Scan(&id, &convID, &ms, &row.Input, &row.Output, &row.CacheRead, &row.CacheWrite, &row.CacheWrite1h); err != nil {
 				qRows.Close()
 				return false, err
 			}
-			p.row.App = c.app
-			p.row.Model = c.model
-			p.row.Speed = c.speed
-			p.row.Time = time.UnixMilli(ms)
-			if cost := store.pricing.Cost(p.row); cost != nil {
-				p.row.Cost = cost
-				pending = append(pending, p)
+			row.Time = time.UnixMilli(ms)
+			if cost := store.pricing.Cost(row); cost != nil {
+				updates = append(updates, newCostUpdate(id, convID, row, *cost))
 			}
 		}
 		err = qRows.Err()
@@ -567,32 +558,7 @@ func (store *Store) repriceMissing(ctx context.Context) (bool, error) {
 			return false, err
 		}
 	}
-	if len(pending) == 0 {
-		return false, nil
-	}
-
-	tx, err := store.db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, "UPDATE usage SET cost=? WHERE id=?")
-	if err != nil {
-		return false, err
-	}
-	touchedConvs := map[int64]struct{}{}
-	for _, p := range pending {
-		if _, err = stmt.ExecContext(ctx, *p.row.Cost, p.id); err != nil {
-			stmt.Close()
-			return false, err
-		}
-		touchedConvs[p.convID] = struct{}{}
-	}
-	stmt.Close()
-	if err = refreshConvSummaries(ctx, tx, touchedConvs); err != nil {
-		return false, err
-	}
-	return true, tx.Commit()
+	return store.applyCostUpdates(ctx, updates)
 }
 
 // repriceAll 重算全部非上报费用记录并仅更新价格发生变化的条目
@@ -607,12 +573,7 @@ func (store *Store) repriceAll(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	type costUpdate struct {
-		id     int64
-		convID int64
-		cost   float64
-	}
-	updates := []costUpdate{}
+	var updates []costUpdate
 	for rows.Next() {
 		var id, convID, ms int64
 		var row model.UsageRow
@@ -627,36 +588,56 @@ func (store *Store) repriceAll(ctx context.Context) (bool, error) {
 			continue
 		}
 		if !oldCost.Valid || math.Abs(*cost-oldCost.Float64) > 1e-9 {
-			updates = append(updates, costUpdate{id: id, convID: convID, cost: *cost})
+			updates = append(updates, newCostUpdate(id, convID, row, *cost))
 		}
 	}
 	err = rows.Err()
 	rows.Close()
-	if err != nil || len(updates) == 0 {
-		return false, err
-	}
-	tx, err := store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, "UPDATE usage SET cost=? WHERE id=?")
+	return store.applyCostUpdates(ctx, updates)
+}
+
+type costUpdate struct {
+	id, convID int64
+	cost       float64
+	speed      string
+}
+
+func newCostUpdate(id, convID int64, row model.UsageRow, cost float64) costUpdate {
+	if row.App == model.UsageOpencode {
+		_, _, row.Speed = billingModel(row.App, row.Model, row.Speed)
+	}
+	return costUpdate{id: id, convID: convID, cost: cost, speed: row.Speed}
+}
+
+// applyCostUpdates 同步写入估算费用和计价档位并更新会话汇总
+func (store *Store) applyCostUpdates(ctx context.Context, updates []costUpdate) (bool, error) {
+	if len(updates) == 0 {
+		return false, nil
+	}
+	batch, err := store.beginWrite(ctx)
 	if err != nil {
 		return false, err
 	}
-	touchedConvs := map[int64]struct{}{}
+	defer batch.rollback()
+	stmt, err := batch.tx.PrepareContext(ctx, "UPDATE usage SET cost=?,speed_id=? WHERE id=?")
+	if err != nil {
+		return false, err
+	}
+	defer stmt.Close()
 	for _, u := range updates {
-		if _, err = stmt.ExecContext(ctx, u.cost, u.id); err != nil {
-			stmt.Close()
+		speedID, err := batch.internSpeed(ctx, u.speed)
+		if err != nil {
 			return false, err
 		}
-		touchedConvs[u.convID] = struct{}{}
+		if _, err = stmt.ExecContext(ctx, u.cost, speedID, u.id); err != nil {
+			return false, err
+		}
+		batch.touchedConvs[u.convID] = struct{}{}
 	}
-	stmt.Close()
-	if err = refreshConvSummaries(ctx, tx, touchedConvs); err != nil {
-		return false, err
-	}
-	return true, tx.Commit()
+	return true, batch.commit(ctx)
 }
 
 // modelLabel 保留OpenCode的提供商与模型组合
@@ -779,6 +760,7 @@ func (store *Store) scanOpenCode(ctx context.Context, rebuild bool) (bool, error
 		}
 		cache := obj(tokens, "cache")
 		row := model.UsageRow{ID: "opencode:" + entry.id, App: model.UsageOpencode, Conversation: "opencode:" + entry.session, Model: coalesce(modelLabel(root), lastModel[entry.session], "unknown/unknown"), Speed: "standard", Time: time.UnixMilli(entry.created), Input: nonnegative(tokens, "input"), Output: nonnegative(tokens, "output") + nonnegative(tokens, "reasoning"), CacheRead: nonnegative(cache, "read"), CacheWrite: nonnegative(cache, "write"), Requests: 1}
+		_, _, row.Speed = billingModel(row.App, row.Model, row.Speed)
 		cost := number(root, "cost")
 		if row.Totals().Tokens == 0 && integer(tokens, "total") == 0 && cost <= 0 {
 			continue

@@ -60,6 +60,7 @@ func TestUsageMigration(t *testing.T) {
 	codex := filepath.Join(home, ".codex", "sessions", "session.jsonl")
 	writeFixture(t, codex, fmt.Sprintf(`{"type":"session_meta","payload":{"id":"codex-session","cwd":"%s"}}
 {"type":"turn_context","payload":{"model":"openai/gpt-5.5"}}
+{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"service_tier":null}}}
 {"type":"event_msg","payload":{"type":"user_message","message":"修复页面 布局"}}
 {"timestamp":"%s","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":110,"cached_input_tokens":20,"cache_write_tokens":10,"output_tokens":30},"total_token_usage":{"input_tokens":110,"output_tokens":30}}}}
 {"timestamp":"%s","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":110,"cached_input_tokens":20,"cache_write_tokens":10,"output_tokens":30},"total_token_usage":{"input_tokens":110,"output_tokens":30}}}}
@@ -171,6 +172,9 @@ func TestUsageMigration(t *testing.T) {
 	}
 	if page.Total != 1 || page.Items[0].Title != "对齐布局索引" {
 		t.Fatalf("全局搜索失败: %+v", page)
+	}
+	if math.Abs(page.Items[0].Totals.Cost-.00131) > 1e-9 {
+		t.Fatalf("Codex 缺省档位未按标准价计算: %+v", page.Items[0].Totals)
 	}
 	detail, err := store.Detail(ctx, "dsh:dsh-root")
 	if err != nil {
@@ -472,6 +476,22 @@ func TestPricing(t *testing.T) {
 		{"促销到期后无死覆盖自动走在线目录", model.UsageRow{App: model.UsageCodex, Model: "gpt-5.6", Speed: "standard", Time: afterPromo, Input: 1_000_000, Output: 1_000_000}, 54, false},
 		{"变体后缀促销期内锁定阶段价", model.UsageRow{App: model.UsageAntigravity, Model: "gemini-4-carbon-high", Speed: "standard", Time: inPromo, Input: 1_000_000, Output: 1_000_000}, 12, false},
 		{"变体后缀到期后走在线目录", model.UsageRow{App: model.UsageAntigravity, Model: "gemini-4-carbon-high", Speed: "standard", Time: afterPromo, Input: 1_000_000, Output: 1_000_000}, 42, false},
+		{"Antigravity Helium 含缓存读取", model.UsageRow{App: model.UsageAntigravity, Model: "gemini-4-helium", Speed: "standard", Input: 2372, Output: 328, CacheRead: 509613}, .044238975, false},
+		{"Devin CLI 的 SWE-2 Max 标价", model.UsageRow{App: model.UsageOpencode, Model: "cli-devin/swe-2-max", Speed: "standard", Input: 1_000_000, Output: 100_000, CacheRead: 500_000}, 4.65, false},
+		{"Codex 自动审查按 Luna 计价", model.UsageRow{App: model.UsageCodex, Model: "codex-auto-review", Speed: "standard", Time: inPromo, Input: 1_000_000}, .2, false},
+		{"Neon 对照组", model.UsageRow{App: model.UsageAntigravity, Model: "gemini-4-neon-control", Speed: "standard", Input: 100_000, CacheRead: 100_000}, .315, false},
+		{"Flash 构建变体促销价", model.UsageRow{App: model.UsageOpencode, Model: "lab/gemini-3.8-flash-build", Speed: "standard", Time: afterPromo, Input: 1_000_000}, .75, false},
+		{"中转模型按请求时间取价", model.UsageRow{App: model.UsageCodex, Model: "relay::kiro-gpt-5.6-terra(max)", Speed: "standard", Time: utc(2026, 7, 29, 23), Input: 1_000_000}, 2.5, false},
+		{"Luna 快速档调价前", model.UsageRow{App: model.UsageCodex, Model: "relay::gpt-5.6-luna", Speed: "fast", Time: utc(2026, 7, 29, 23), Input: 1_000_000}, 2, false},
+		{"Luna 快速档调价后", model.UsageRow{App: model.UsageCodex, Model: "relay::gpt-5.6-luna", Speed: "fast", Time: utc(2026, 7, 30, 0), Input: 1_000_000}, .4, false},
+		{"Daybreak 促销前", model.UsageRow{App: model.UsageCodex, Model: "gpt-daybreak-blue-latest", Speed: "standard", Time: beforePromo, Input: 1_000_000}, 5, false},
+		{"Daybreak 快速档促销价", model.UsageRow{App: model.UsageCodex, Model: "gpt-daybreak-blue-latest", Speed: "fast", Time: inPromo, Input: 1_000_000}, 8, false},
+		{"Claude 点号版本和推理档", model.UsageRow{App: model.UsageOpencode, Model: "cli/claude-opus-4.8(max)", Speed: "standard", Input: 1_000_000}, 5, false},
+		{"模型标注快速档", model.UsageRow{App: model.UsageOpencode, Model: "cli/gpt-5.3-codex-fast(xhigh)", Speed: "standard", Input: 1_000_000}, 3.5, false},
+		{"同名免费渠道", model.UsageRow{App: model.UsageOpencode, Model: "opencode/gpt-5-nano", Speed: "standard", Time: utc(2026, 3, 29, 0), Input: 1_000_000}, 0, false},
+		{"免费期后按目录计价", model.UsageRow{App: model.UsageOpencode, Model: "opencode/gpt-5-nano", Speed: "standard", Time: inPromo, Input: 1_000_000}, .05, false},
+		{"仅显式免费版本为零", model.UsageRow{App: model.UsageOpencode, Model: "opencode/deepseek-v4-flash-free", Speed: "standard", Time: inPromo, Input: 1_000_000}, 0, false},
+		{"未知变体不猜价", model.UsageRow{App: model.UsageAntigravity, Model: "gemini-4-neon-unknown", Speed: "standard", Input: 100}, 0, true},
 		{"CodexFast超272K不返回nil", model.UsageRow{App: model.UsageCodex, Model: "gpt-5.6", Speed: "fast", Time: inPromo, Input: 300_000, Output: 100_000}, 6.4, false},
 		{"Haiku5.5短上下文", model.UsageRow{App: model.UsageClaude, Model: "claude-haiku-5-5", Speed: "standard", Time: inPromo, Input: 100_000, Output: 100_000}, 0.06, false},
 		{"Haiku5.5超100K阶梯", model.UsageRow{App: model.UsageClaude, Model: "claude-haiku-5-5", Speed: "standard", Time: inPromo, Input: 1, CacheRead: 100_000, Output: 100_000}, 0.2550005, false},
@@ -521,8 +541,12 @@ func TestPricing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	staleCost, reportedCost := 99.0, 1.23
-	if err = batch.saveUsage(ctx, model.UsageRow{ID: "rp:calc", App: model.UsageCodex, Conversation: "codex:rp", Model: "gpt-5.6", Speed: "standard", Time: inPromo, Input: 1_000_000, Cost: &staleCost, Requests: 1}, "rp-src"); err != nil {
+	staleCost, reportedCost := 5.0, 1.23
+	if err = batch.saveUsage(ctx, model.UsageRow{ID: "rp:calc", App: model.UsageCodex, Conversation: "codex:rp", Model: "gpt-daybreak-blue-latest", Speed: "standard", Time: inPromo, Input: 1_000_000, Cost: &staleCost, Requests: 1}, "rp-src"); err != nil {
+		batch.rollback()
+		t.Fatal(err)
+	}
+	if err = batch.saveUsage(ctx, model.UsageRow{ID: "rp:fast", App: model.UsageOpencode, Conversation: "opencode:rp", Model: "cli-openai-fast/gpt-5.4(xhigh)", Speed: "standard", Time: inPromo, Input: 1_000_000, Requests: 1}, "rp-src"); err != nil {
 		batch.rollback()
 		t.Fatal(err)
 	}
@@ -533,11 +557,18 @@ func TestPricing(t *testing.T) {
 	if err = batch.commit(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if updated, err := store.repriceMissing(ctx); err != nil || !updated {
+		t.Fatalf("未补齐 OpenCode 快速档费用: updated=%v err=%v", updated, err)
+	}
+	fast, err := store.Detail(ctx, "opencode:rp")
+	if err != nil || fast.Conversation.Speed != "fast" || fast.Conversation.Totals.Cost != 5 {
+		t.Fatalf("OpenCode 快速档与费用不一致: %+v %v", fast.Conversation, err)
+	}
 	if updated, err := store.repriceAll(ctx); err != nil || !updated {
 		t.Fatalf("repriceAll 未更新过期计算行: updated=%v err=%v", updated, err)
 	}
 	totals, err := store.Totals(ctx, nil, inPromo.Add(-time.Hour), inPromo.Add(time.Hour))
-	if err != nil || math.Abs(totals.Cost-5.23) > 1e-9 {
+	if err != nil || math.Abs(totals.Cost-10.23) > 1e-9 {
 		t.Fatalf("repriceAll 后 usage_rollup 汇总错误: %+v %v", totals, err)
 	}
 	detail, err := store.Detail(ctx, "codex:rp")
