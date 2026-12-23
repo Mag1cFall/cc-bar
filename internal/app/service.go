@@ -291,13 +291,14 @@ func (service *Service) localServices() map[string]LocalService {
 	return result
 }
 
-// SaveSettings 保存设置并更新对应的桌面功能
+// SaveSettings 保存设置并更新对应的桌面功能，悬浮窗位置只由 SetHudPosition 更新
 func (service *Service) SaveSettings(settings model.Settings) error {
 	if settings.QuotaIntervalMinutes < 1 || settings.UsageIntervalMinutes < 1 {
 		return errors.New("刷新间隔至少为1分钟")
 	}
 	service.mu.Lock()
 	previous := service.settings
+	settings.HudLeft, settings.HudTop = previous.HudLeft, previous.HudTop
 	if err := writeJSON(service.dataDir, "settings.json", settings); err != nil {
 		service.mu.Unlock()
 		return err

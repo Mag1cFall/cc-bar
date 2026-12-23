@@ -551,16 +551,20 @@ func agFileStamp(info, walInfo fs.FileInfo) fileStamp {
 	return stamp
 }
 
+type agCandidate struct {
+	path         string
+	cid          string
+	info         fs.FileInfo
+	curStamp     fileStamp
+	hasActiveWAL bool
+}
+
+// agSave 将已解析的对话写入批次并返回会话信息是否变更
+type agSave func(batch *writeBatch, summaries func() map[string]agSummary) (bool, error)
+
 // scanAntigravity 只读增量扫描 Antigravity 与 agy 对话数据库
 func (store *Store) scanAntigravity(ctx context.Context, known map[string]fileStamp, rebuild bool, addProgress func(int) int, setProgress func(int, bool)) (bool, error) {
-	type candidate struct {
-		path         string
-		cid          string
-		info         fs.FileInfo
-		curStamp     fileStamp
-		hasActiveWAL bool
-	}
-	dirty := []candidate{}
+	dirty := []agCandidate{}
 	seen := map[string]bool{}
 	var problems []error
 	for _, root := range AntigravityRoots(store.home) {
@@ -612,7 +616,7 @@ func (store *Store) scanAntigravity(ctx context.Context, known map[string]fileSt
 				}
 			}
 			cid := strings.TrimSuffix(name, filepath.Ext(name))
-			dirty = append(dirty, candidate{path: path, cid: cid, info: info, curStamp: curStamp, hasActiveWAL: wal})
+			dirty = append(dirty, agCandidate{path: path, cid: cid, info: info, curStamp: curStamp, hasActiveWAL: wal})
 		}
 	}
 	if len(dirty) == 0 {
@@ -637,14 +641,6 @@ func (store *Store) scanAntigravity(ctx context.Context, known map[string]fileSt
 	baseCompleted := 0
 	const batchFlushSize = 50
 
-	ensureBatch := func() error {
-		if batch != nil {
-			return nil
-		}
-		var err error
-		batch, err = store.beginWrite(ctx)
-		return err
-	}
 	flushBatch := func() error {
 		if batch == nil {
 			return nil
@@ -667,47 +663,54 @@ func (store *Store) scanAntigravity(ctx context.Context, known map[string]fileSt
 		}
 	}()
 
-	for index, item := range dirty {
+	getSummaries := func() map[string]agSummary {
+		if summaries == nil {
+			summaries = loadAgSummaries(ctx, store.home)
+			if addProgress != nil {
+				baseCompleted = addProgress(len(dirty))
+				progressStarted = true
+			}
+		}
+		return summaries
+	}
+	type parsed struct {
+		save agSave
+		err  error
+	}
+	index := -1
+	for result := range inOrder(ctx, dirty, func(ctx context.Context, item agCandidate) parsed {
+		stamp, hasStamp := known[item.path]
+		save, err := store.parseAntigravityDB(ctx, item, offsets[item.path], hasStamp && stamp == item.curStamp)
+		return parsed{save, err}
+	}) {
+		index++
+		item := dirty[index]
 		if err := ctx.Err(); err != nil {
 			return mutated, err
 		}
-		prevOffset := int64(0)
-		if offsets != nil {
-			prevOffset = offsets[item.path]
-		}
-		stamp, hasStamp := known[item.path]
-		changed, metaChanged, fatal, err := store.scanAntigravityDB(ctx, item.path, item.cid, item.info, item.curStamp, item.hasActiveWAL, prevOffset, hasStamp, stamp, func() map[string]agSummary {
-			if summaries == nil {
-				summaries = loadAgSummaries(ctx, store.home)
-				if addProgress != nil {
-					baseCompleted = addProgress(len(dirty))
-					progressStarted = true
-				}
+		if result.err != nil {
+			if !isSQLiteBusy(result.err) {
+				problems = append(problems, fmt.Errorf("%s: %w", item.path, result.err))
 			}
-			return summaries
-		}, func() (*writeBatch, error) {
-			if err := ensureBatch(); err != nil {
-				return nil, err
-			}
-			return batch, nil
-		})
-		if err != nil {
-			if fatal {
-				return mutated, errors.Join(append(problems, fmt.Errorf("%s: %w", item.path, err))...)
-			}
-			if isSQLiteBusy(err) {
-				continue
-			}
-			problems = append(problems, fmt.Errorf("%s: %w", item.path, err))
 			continue
 		}
-		if changed || metaChanged {
+		if result.save != nil {
+			if batch == nil {
+				var err error
+				if batch, err = store.beginWrite(ctx); err != nil {
+					return mutated, errors.Join(append(problems, err)...)
+				}
+			}
+			metaChanged, err := result.save(batch, getSummaries)
+			if err != nil {
+				return mutated, errors.Join(append(problems, fmt.Errorf("%s: %w", item.path, err))...)
+			}
 			if metaChanged {
 				mutated = true
 			}
 			pendingInBatch++
 			if pendingInBatch >= batchFlushSize {
-				if err = flushBatch(); err != nil {
+				if err := flushBatch(); err != nil {
 					return mutated, errors.Join(append(problems, err)...)
 				}
 				if progressStarted && setProgress != nil {
@@ -715,6 +718,9 @@ func (store *Store) scanAntigravity(ctx context.Context, known map[string]fileSt
 				}
 			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return mutated, err
 	}
 	if err := flushBatch(); err != nil {
 		return mutated, errors.Join(append(problems, err)...)
@@ -725,29 +731,27 @@ func (store *Store) scanAntigravity(ctx context.Context, known map[string]fileSt
 	return mutated, errors.Join(problems...)
 }
 
-// scanAntigravityDB 在单一只读事务中解析单个对话数据库的新增 gen_metadata 记录
-func (store *Store) scanAntigravityDB(
-	ctx context.Context,
-	path, cid string,
-	info fs.FileInfo,
-	curStamp fileStamp,
-	hasActiveWAL bool,
-	prevOffset int64,
-	hasStamp bool,
-	stamp fileStamp,
-	getSummaries func() map[string]agSummary,
-	getBatch func() (*writeBatch, error),
-) (bool, bool, bool, error) {
+// parseAntigravityDB 在单一只读事务中解析单个对话数据库的新增 gen_metadata 记录，无需写入时返回 nil
+func (store *Store) parseAntigravityDB(ctx context.Context, file agCandidate, prevOffset int64, current bool) (agSave, error) {
+	path, cid, curStamp := file.path, file.cid, file.curStamp
+	stampOnly := func(offset int64) agSave {
+		if file.hasActiveWAL || current {
+			return nil
+		}
+		return func(batch *writeBatch, _ func() map[string]agSummary) (bool, error) {
+			return false, saveStateStamp(ctx, batch.tx, path, scanState{Model: "antigravity", Speed: "standard", Offset: offset, Session: cid}, curStamp)
+		}
+	}
 	read, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?mode=ro&_pragma=busy_timeout(2000)")
 	if err != nil {
-		return false, false, false, err
+		return nil, err
 	}
 	defer read.Close()
 	read.SetMaxOpenConns(1)
 
 	rtx, err := read.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return false, false, false, err
+		return nil, err
 	}
 	defer rtx.Rollback()
 
@@ -755,37 +759,13 @@ func (store *Store) scanAntigravityDB(
 	err = rtx.QueryRowContext(ctx, "SELECT COALESCE(MAX(idx),-1) FROM gen_metadata").Scan(&maxIdx)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "no such table") {
-			_ = rtx.Rollback()
-			_ = read.Close()
-			if !hasActiveWAL && (!hasStamp || stamp != curStamp) {
-				batch, bErr := getBatch()
-				if bErr != nil {
-					return false, false, true, bErr
-				}
-				if err = saveStateStamp(ctx, batch.tx, path, scanState{Model: "antigravity", Speed: "standard", Offset: 0, Session: cid}, curStamp); err != nil {
-					return false, false, true, err
-				}
-				return true, false, false, nil
-			}
-			return false, false, false, nil
+			return stampOnly(0), nil
 		}
-		return false, false, false, err
+		return nil, err
 	}
 
 	if maxIdx < 0 || (prevOffset > 0 && maxIdx+1 <= prevOffset) {
-		_ = rtx.Rollback()
-		_ = read.Close()
-		if !hasActiveWAL && (!hasStamp || stamp != curStamp) {
-			batch, bErr := getBatch()
-			if bErr != nil {
-				return false, false, true, bErr
-			}
-			if err = saveStateStamp(ctx, batch.tx, path, scanState{Model: "antigravity", Speed: "standard", Offset: max(prevOffset, 0), Session: cid}, curStamp); err != nil {
-				return false, false, true, err
-			}
-			return true, false, false, nil
-		}
-		return false, false, false, nil
+		return stampOnly(max(prevOffset, 0)), nil
 	}
 
 	type parsedItem struct {
@@ -794,7 +774,7 @@ func (store *Store) scanAntigravityDB(
 	}
 	rows, err := rtx.QueryContext(ctx, "SELECT idx,data FROM gen_metadata WHERE idx>=? ORDER BY idx", prevOffset)
 	if err != nil {
-		return false, false, false, err
+		return nil, err
 	}
 	items := []parsedItem{}
 	minStep, maxStep := int64(-1), int64(-1)
@@ -803,7 +783,7 @@ func (store *Store) scanAntigravityDB(
 		var blob []byte
 		if err = rows.Scan(&idx, &blob); err != nil {
 			rows.Close()
-			return false, false, false, err
+			return nil, err
 		}
 		if len(blob) == 0 {
 			continue
@@ -825,23 +805,11 @@ func (store *Store) scanAntigravityDB(
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
-		return false, false, false, err
+		return nil, err
 	}
 
 	if len(items) == 0 {
-		_ = rtx.Rollback()
-		_ = read.Close()
-		if !hasActiveWAL && (!hasStamp || stamp != curStamp) {
-			batch, bErr := getBatch()
-			if bErr != nil {
-				return false, false, true, bErr
-			}
-			if err = saveStateStamp(ctx, batch.tx, path, scanState{Model: "antigravity", Speed: "standard", Offset: max(prevOffset, 0), Session: cid}, curStamp); err != nil {
-				return false, false, true, err
-			}
-			return true, false, false, nil
-		}
-		return false, false, false, nil
+		return stampOnly(max(prevOffset, 0)), nil
 	}
 
 	stepTimes := map[int64]time.Time{}
@@ -866,82 +834,76 @@ func (store *Store) scanAntigravityDB(
 	if rtx.QueryRowContext(ctx, "SELECT data FROM trajectory_metadata_blob WHERE id='main'").Scan(&tblob) == nil && len(tblob) > 0 {
 		trajMeta = parseAgTrajectoryMeta(tblob)
 	}
-	_ = rtx.Rollback()
-	_ = read.Close()
+	return func(batch *writeBatch, getSummaries func() map[string]agSummary) (bool, error) {
+		summaries := getSummaries()
+		rootID := agRootConversation(cid, trajMeta, summaries)
+		isSubagent := rootID != cid
+		convID := "antigravity:" + rootID
+		lastTime := trajMeta.CreatedAt
+		if lastTime.IsZero() {
+			lastTime = file.info.ModTime()
+		}
 
-	summaries := getSummaries()
-	batch, err := getBatch()
-	if err != nil {
-		return false, false, true, err
-	}
-
-	rootID := agRootConversation(cid, trajMeta, summaries)
-	isSubagent := rootID != cid
-	convID := "antigravity:" + rootID
-	lastTime := trajMeta.CreatedAt
-	if lastTime.IsZero() {
-		lastTime = info.ModTime()
-	}
-
-	for _, item := range items {
-		var eventTime time.Time
-		for _, si := range item.meta.StepIndices {
-			if t, ok := stepTimes[si]; ok {
-				eventTime = t
-				break
+		for _, item := range items {
+			var eventTime time.Time
+			for _, si := range item.meta.StepIndices {
+				if t, ok := stepTimes[si]; ok {
+					eventTime = t
+					break
+				}
+			}
+			if eventTime.IsZero() {
+				eventTime = lastTime
+			} else {
+				lastTime = eventTime
+			}
+			row := model.UsageRow{
+				ID:           fmt.Sprintf("antigravity:%s:%d", cid, item.idx),
+				App:          model.UsageAntigravity,
+				Conversation: convID,
+				Model:        antigravityModelName(item.meta),
+				Speed:        "standard",
+				Time:         eventTime,
+				Input:        item.meta.Input,
+				Output:       item.meta.Output,
+				CacheRead:    item.meta.CacheRead,
+				CacheWrite:   item.meta.CacheWrite,
+				Requests:     1,
+			}
+			row.Cost = store.pricing.Cost(row)
+			if err := batch.saveUsage(ctx, row, path); err != nil {
+				return false, err
 			}
 		}
-		if eventTime.IsZero() {
-			eventTime = lastTime
-		} else {
-			lastTime = eventTime
-		}
-		row := model.UsageRow{
-			ID:           fmt.Sprintf("antigravity:%s:%d", cid, item.idx),
-			App:          model.UsageAntigravity,
-			Conversation: convID,
-			Model:        antigravityModelName(item.meta),
-			Speed:        "standard",
-			Time:         eventTime,
-			Input:        item.meta.Input,
-			Output:       item.meta.Output,
-			CacheRead:    item.meta.CacheRead,
-			CacheWrite:   item.meta.CacheWrite,
-			Requests:     1,
-		}
-		row.Cost = store.pricing.Cost(row)
-		if err = batch.saveUsage(ctx, row, path); err != nil {
-			return false, false, true, err
-		}
-	}
 
-	nextOffset := items[len(items)-1].idx + 1
-	summary := summaries[cid]
-	rootSummary := summaries[rootID]
-	title := cleanTitle(coalesce(rootSummary.Title, rootSummary.Preview))
-	cwd := coalesce(rootSummary.Workspace, trajMeta.Workspace, summary.Workspace)
-	source, branch := "", ""
-	if !isSubagent {
-		title = cleanTitle(coalesce(summary.Title, summary.Preview))
-		cwd = coalesce(trajMeta.Workspace, summary.Workspace)
-		source = path
-		branch = trajMeta.Branch
-	}
-	convChanged, err := saveConversation(ctx, batch.tx, convID, title, cwd, source, branch, isSubagent, true)
-	if err != nil {
-		return false, false, true, err
-	}
-	if err = saveStateStamp(ctx, batch.tx, path, scanState{
-		Model:    "antigravity",
-		Speed:    "standard",
-		Offset:   nextOffset,
-		Session:  cid,
-		Title:    title,
-		Cwd:      cwd,
-		Branch:   branch,
-		Subtasks: isSubagent,
-	}, curStamp); err != nil {
-		return false, false, true, err
-	}
-	return true, convChanged, false, nil
+		nextOffset := items[len(items)-1].idx + 1
+		summary := summaries[cid]
+		rootSummary := summaries[rootID]
+		title := cleanTitle(coalesce(rootSummary.Title, rootSummary.Preview))
+		cwd := coalesce(rootSummary.Workspace, trajMeta.Workspace, summary.Workspace)
+		source, branch := "", ""
+		if !isSubagent {
+			title = cleanTitle(coalesce(summary.Title, summary.Preview))
+			cwd = coalesce(trajMeta.Workspace, summary.Workspace)
+			source = path
+			branch = trajMeta.Branch
+		}
+		convChanged, err := saveConversation(ctx, batch.tx, convID, title, cwd, source, branch, isSubagent, true)
+		if err != nil {
+			return false, err
+		}
+		if err = saveStateStamp(ctx, batch.tx, path, scanState{
+			Model:    "antigravity",
+			Speed:    "standard",
+			Offset:   nextOffset,
+			Session:  cid,
+			Title:    title,
+			Cwd:      cwd,
+			Branch:   branch,
+			Subtasks: isSubagent,
+		}, curStamp); err != nil {
+			return false, err
+		}
+		return convChanged, nil
+	}, nil
 }

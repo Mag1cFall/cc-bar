@@ -7,12 +7,11 @@ import (
 	"path/filepath"
 
 	"github.com/Mag1cFall/cc-bar/internal/app"
-	"github.com/Mag1cFall/cc-bar/internal/browser"
 	"github.com/Mag1cFall/cc-bar/internal/desktop"
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
-var version = "0.1.8"
+var version = "0.2.0"
 
 func main() {
 	if err := run(); err != nil {
@@ -59,19 +58,10 @@ func run() (err error) {
 			logger.Error("启动失败", "error", err)
 		}
 	}()
-	closeProgress := func() {}
-	if !browser.Ready(directory) {
-		closeProgress = desktop.ShowStartupProgress()
-		defer closeProgress()
-	}
-	browserPath, err := browser.Prepare(directory)
-	if err != nil {
-		return err
-	}
 	service, err := app.New(directory, home, version, logger)
 	if err != nil {
 		return err
 	}
 	service.SetLogLevel(&logLevel)
-	return desktop.Run(service, logger, browserPath, closeProgress)
+	return desktop.Run(service, logger)
 }

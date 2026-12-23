@@ -1,6 +1,7 @@
 package usage
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -10,12 +11,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Mag1cFall/cc-bar/internal/model"
 	"github.com/klauspost/compress/zstd"
+	"golang.org/x/sys/windows"
 )
 
 // writeFixture 创建当前测试所需的日志文件
@@ -282,87 +285,196 @@ func TestUsageMigration(t *testing.T) {
 	}
 }
 
-// TestSchemaV1ToV2Migration 验证旧版V1数据库无损幂等升级到V2及预聚合查询一致性
-func TestSchemaV1ToV2Migration(t *testing.T) {
-	ctx := context.Background()
+// TestLegacyDatabaseRefused 验证旧格式数据库被拒绝打开且文件内容保持原样
+func TestLegacyDatabaseRefused(t *testing.T) {
 	dataDir := t.TempDir()
-	home := t.TempDir()
 	dbPath := filepath.Join(dataDir, "usage.db")
-
-	legacy, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath))
+	legacy, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath)+"?_pragma=journal_mode(WAL)")
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacySchema := `
-CREATE TABLE usage (
- event_key TEXT PRIMARY KEY,source TEXT NOT NULL,app INTEGER NOT NULL,
- conversation TEXT NOT NULL,model TEXT NOT NULL,speed TEXT NOT NULL,time INTEGER NOT NULL,
- input INTEGER NOT NULL,output INTEGER NOT NULL,cache_read INTEGER NOT NULL,
- cache_write INTEGER NOT NULL,cost REAL,cache_write_1h INTEGER NOT NULL DEFAULT 0);
-CREATE INDEX usage_time ON usage(time,app);
-CREATE INDEX usage_app_time ON usage(app,time);
-CREATE INDEX usage_conversation ON usage(conversation);
-CREATE TABLE scan_file (
- path TEXT PRIMARY KEY,length INTEGER NOT NULL,modified INTEGER NOT NULL,
- offset INTEGER NOT NULL,model TEXT,speed TEXT,signature TEXT,
- session TEXT,emitting TEXT,title TEXT,cwd TEXT,branch TEXT,
- subtasks INTEGER NOT NULL DEFAULT 0,sidechain_all INTEGER);
-CREATE TABLE conversation (
- id TEXT PRIMARY KEY,title TEXT,cwd TEXT,source TEXT,branch TEXT,
- subtasks INTEGER NOT NULL DEFAULT 0,project TEXT,project_status TEXT,
- cache_write_avail INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE scan_meta(name TEXT PRIMARY KEY,value INTEGER NOT NULL);
-CREATE TABLE scan_blob(name TEXT PRIMARY KEY,value TEXT NOT NULL);
-CREATE TABLE scan_candidate(path TEXT NOT NULL,session TEXT NOT NULL,cwd TEXT NOT NULL,
- sidechain INTEGER NOT NULL,PRIMARY KEY(path,session,cwd,sidechain));`
-	if _, err = legacy.Exec(legacySchema); err != nil {
-		t.Fatal(err)
-	}
-	t1 := time.Date(2026, 10, 1, 9, 7, 12, 0, time.Local)
-	t2 := time.Date(2026, 10, 1, 10, 20, 0, 0, time.Local)
-	t3 := time.Date(2026, 10, 2, 11, 35, 0, 0, time.Local)
-	if _, err = legacy.Exec(`
-INSERT INTO usage(event_key,source,app,conversation,model,speed,time,input,output,cache_read,cache_write,cost,cache_write_1h) VALUES
- ('codex:s1#1','/tmp/codex1.jsonl',0,'codex:s1','gpt-5.4','standard',?,1000,200,500,0,0.05,0),
- ('claude:m1','/tmp/claude1.jsonl',1,'claude:c1','claude-opus-4-6','fast',?,2000,300,100,50,NULL,20),
- ('claude:m2','/tmp/claude1.jsonl',1,'claude:c1','claude-sonnet-4-6','standard',?,500,100,0,0,0.02,0),
- ('omp:e1@ts','/tmp/omp1.jsonl',6,'omp:o1','wjkde/gpt-5.6-sol','standard',?,400,50,100,0,0.12,0),
- ('dsh:root:1','/tmp/dsh1.zstd',5,'dsh:root','deepseek/deepseek-flash','standard',?,300,40,0,0,0.01,0);
-INSERT INTO scan_blob(name,value) VALUES
- ('usage-cost:omp:e1@ts','{"input":0.08,"output":0.03,"cacheRead":0.01,"cacheWrite":0}'),
- ('dsh_roots','{"root":"root"}');
-INSERT INTO conversation(id,title,cwd,source,branch,subtasks,project,project_status,cache_write_avail) VALUES
- ('codex:s1','Codex标题','/proj/a','/tmp/codex1.jsonl','main',0,'/proj/a','available',0),
- ('claude:c1','Claude跨日对话','/proj/b','/tmp/claude1.jsonl','dev',1,'/proj/b','available',1),
- ('omp:o1','OMP会话','/proj/c','/tmp/omp1.jsonl','',0,'/proj/c','available',1);
-INSERT INTO scan_meta(name,value) VALUES('opencode',12345);`,
-		t1.UnixMilli(), t2.UnixMilli(), t3.UnixMilli(), t2.UnixMilli(), t3.UnixMilli()); err != nil {
+	if _, err = legacy.Exec("CREATE TABLE usage (event_key TEXT PRIMARY KEY,time INTEGER NOT NULL);INSERT INTO usage VALUES('codex:s1#1',1)"); err != nil {
 		t.Fatal(err)
 	}
 	if err = legacy.Close(); err != nil {
 		t.Fatal(err)
 	}
+	before, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store, err := Open(dataDir, t.TempDir()); err == nil {
+		store.Close()
+		t.Fatal("旧格式数据库被直接打开")
+	} else if !strings.Contains(err.Error(), "0.1.8") {
+		t.Fatalf("未说明转换方法: %v", err)
+	}
+	after, err := os.ReadFile(dbPath)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("旧数据库被改动: %v", err)
+	}
+}
 
+// TestParallelScanOrder 验证重复记录归属排序靠前的文件，单个文件失败不影响其余文件
+func TestParallelScanOrder(t *testing.T) {
+	ctx := context.Background()
+	home, dataDir := t.TempDir(), t.TempDir()
+	root := filepath.Join(home, ".claude", "projects", "p")
+	line := func(id string, input int) string {
+		return fmt.Sprintf(`{"type":"assistant","timestamp":"2026-10-01T00:00:00Z","sessionId":"11111111-1111-4111-8111-111111111111","requestId":"r-%s","message":{"id":"%s","model":"claude-opus-4-6","role":"assistant","stop_reason":"end_turn","usage":{"input_tokens":%d,"output_tokens":1}}}`+"\n", id, id, input)
+	}
+	const files = 700
+	for i := range files {
+		writeFixture(t, filepath.Join(root, fmt.Sprintf("%08d-0000-4000-8000-000000000000.jsonl", i)), line("shared", 1000+i)+line(fmt.Sprint(i), 1)+strings.Repeat(" ", 200000)+"\n"+line(fmt.Sprint("tail", i), 1))
+	}
+	locked := filepath.Join(root, "00000003-0000-4000-8000-000000000000.jsonl")
+	name, err := windows.UTF16PtrFromString(locked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, err := windows.CreateFile(name, windows.GENERIC_READ, 0, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { windows.CloseHandle(handle) }()
 	store, err := Open(dataDir, home)
 	if err != nil {
-		t.Fatalf("V1到V2迁移失败: %v", err)
+		t.Fatal(err)
 	}
-	var ver int
-	if err = store.db.QueryRow("PRAGMA user_version").Scan(&ver); err != nil || ver != currentSchemaVersion {
-		t.Fatalf("schema版本错误: %d %v", ver, err)
+	defer store.Close()
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err = store.Scan(cancelled, false); err == nil {
+		t.Fatal("取消的扫描未返回错误")
 	}
-	var leftBlobs int
-	if err = store.db.QueryRow("SELECT COUNT(*) FROM scan_blob WHERE name LIKE 'usage-cost:%'").Scan(&leftBlobs); err != nil || leftBlobs != 0 {
-		t.Fatalf("旧usage-cost未迁出scan_blob: %d %v", leftBlobs, err)
+	if err = store.Scan(ctx, false); err == nil || !strings.Contains(err.Error(), "00000003") {
+		t.Fatalf("被占用的文件未报告: %v", err)
 	}
-	var dshBlob string
-	if err = store.db.QueryRow("SELECT value FROM scan_blob WHERE name='dsh_roots'").Scan(&dshBlob); err != nil || dshBlob != `{"root":"root"}` {
-		t.Fatalf("非usage-cost的scan_blob丢失: %q %v", dshBlob, err)
+	check := func(rows int64) {
+		t.Helper()
+		totals, err := store.Totals(ctx, nil, time.UnixMilli(0), time.Now())
+		if err != nil || totals.Requests != rows || totals.Input != 1000+rows-1 {
+			t.Fatalf("统计结果错误: %+v %v", totals, err)
+		}
+	}
+	check(1 + 2*(files-1))
+	if err = windows.CloseHandle(handle); err != nil {
+		t.Fatal(err)
+	}
+	handle = windows.InvalidHandle
+	if err = store.Scan(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	check(1 + 2*files)
+}
+
+// TestRebuildKeepsOrphans 验证重建只重扫仍存在的日志，来源已删除的记录与会话信息保留
+func TestRebuildKeepsOrphans(t *testing.T) {
+	ctx := context.Background()
+	home, dataDir := t.TempDir(), t.TempDir()
+	root := filepath.Join(home, ".claude", "projects", "p")
+	paths := map[string]string{}
+	for index, name := range []string{"11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"} {
+		paths[name] = filepath.Join(root, name+".jsonl")
+		writeFixture(t, paths[name], fmt.Sprintf(`{"type":"user","sessionId":"%[1]s","message":{"role":"user","content":"title %[2]d"}}
+{"type":"assistant","timestamp":"2026-10-0%[2]dT00:00:00Z","sessionId":"%[1]s","cwd":"/p","message":{"id":"m%[2]d","model":"claude-opus-4-6","role":"assistant","stop_reason":"end_turn","usage":{"input_tokens":%[2]d00,"output_tokens":1}}}
+`, name, index+1))
+	}
+	openCodePath := filepath.Join(home, ".local", "share", "opencode", "opencode.db")
+	if err := os.MkdirAll(filepath.Dir(openCodePath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	openCode, err := sql.Open("sqlite", openCodePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer openCode.Close()
+	if _, err = openCode.Exec(`CREATE TABLE workspace(id TEXT,branch TEXT);CREATE TABLE session(id TEXT,title TEXT,directory TEXT,workspace_id TEXT);CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);CREATE TABLE part(id TEXT,session_id TEXT,time_created INTEGER,data TEXT);
+INSERT INTO session VALUES('kept','kept','',''),('deleted','deleted','','');
+INSERT INTO message SELECT 'm-'||id,id,1791000000000,1791000000000,'{"role":"assistant","providerID":"anthropic","modelID":"claude-sonnet-4-6","cost":9.99,"tokens":{"input":10,"output":1}}' FROM session`); err != nil {
+		t.Fatal(err)
+	}
+	ompMain := filepath.Join(home, ".omp", "agent", "sessions", "p", "2026-10-01T00-00-00_33333333-3333-4333-8333-333333333333")
+	for path, id := range map[string]string{ompMain + ".jsonl": "33333333-3333-4333-8333-333333333333", filepath.Join(ompMain, "sub.jsonl"): "sub"} {
+		writeFixture(t, path, fmt.Sprintf(`{"type":"session","id":"%[1]s","cwd":"/p"}
+{"type":"message","id":"%[1]s","timestamp":"2026-10-01T00:00:00Z","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-6","usage":{"input":5,"output":1}}}
+`, id))
+	}
+	store, err := Open(dataDir, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err = store.Scan(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.Conversations(ctx, model.ConversationQuery{})
+	if err != nil || before.Total != 5 {
+		t.Fatalf("扫描结果错误: %+v %v", before, err)
+	}
+	if err = os.Remove(paths["11111111-1111-4111-8111-111111111111"]); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Remove(ompMain + ".jsonl"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = openCode.Exec("DELETE FROM message WHERE session_id='deleted';DELETE FROM session WHERE id='deleted'"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err = store.Scan(ctx, true); err != nil {
+			t.Fatal(err)
+		}
+		totals, err := store.Totals(ctx, nil, time.UnixMilli(0), time.Now())
+		if err != nil || totals.Requests != 6 || totals.Input != 330 {
+			t.Fatalf("重建后总计错误: %+v %v", totals, err)
+		}
+		after, err := store.Conversations(ctx, model.ConversationQuery{})
+		if err != nil || !reflect.DeepEqual(before.Items, after.Items) {
+			t.Fatalf("重建后会话错误:\n%+v\n%+v %v", before.Items, after.Items, err)
+		}
+	}
+}
+
+// TestUsageQueries 验证预聚合查询、补价、去重与来源删除的一致性
+func TestUsageQueries(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	home := t.TempDir()
+	t1 := time.Date(2026, 10, 1, 9, 7, 12, 0, time.Local)
+	t2 := time.Date(2026, 10, 1, 10, 20, 0, 0, time.Local)
+	t3 := time.Date(2026, 10, 2, 11, 35, 0, 0, time.Local)
+	store, err := Open(dataDir, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed, err := store.beginWrite(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cost := func(value float64) *float64 { return &value }
+	for _, item := range []struct {
+		source string
+		row    model.UsageRow
+	}{
+		{"/tmp/codex1.jsonl", model.UsageRow{ID: "codex:s1#1", App: model.UsageCodex, Conversation: "codex:s1", Model: "gpt-5.4", Speed: "standard", Time: t1, Input: 1000, Output: 200, CacheRead: 500, Cost: cost(.05)}},
+		{"/tmp/claude1.jsonl", model.UsageRow{ID: "claude:m1", App: model.UsageClaude, Conversation: "claude:c1", Model: "claude-opus-4-6", Speed: "fast", Time: t2, Input: 2000, Output: 300, CacheRead: 100, CacheWrite: 50, CacheWrite1h: 20}},
+		{"/tmp/claude1.jsonl", model.UsageRow{ID: "claude:m2", App: model.UsageClaude, Conversation: "claude:c1", Model: "claude-sonnet-4-6", Speed: "standard", Time: t3, Input: 500, Output: 100, Cost: cost(.02)}},
+		{"/tmp/omp1.jsonl", model.UsageRow{ID: "omp:e1@ts", App: model.UsageOmp, Conversation: "omp:o1", Model: "wjkde/gpt-5.6-sol", Speed: "standard", Time: t2, Input: 400, Output: 50, CacheRead: 100, Cost: cost(.12), ReportedCosts: &model.CostBreakdown{Input: .08, Output: .03, CacheRead: .01}}},
+		{"/tmp/dsh1.zstd", model.UsageRow{ID: "dsh:root:1", App: model.UsageDsh, Conversation: "dsh:root", Model: "deepseek/deepseek-flash", Speed: "standard", Time: t3, Input: 300, Output: 40, Cost: cost(.01)}},
+	} {
+		if err = seed.saveUsage(ctx, item.row, item.source); err != nil {
+			seed.rollback()
+			t.Fatal(err)
+		}
+	}
+	if err = seed.commit(ctx); err != nil {
+		t.Fatal(err)
 	}
 
 	allTotals, err := store.Totals(ctx, nil, time.UnixMilli(0), t3.Add(time.Hour))
 	if err != nil || allTotals.Requests != 5 || allTotals.Input != 4200 || allTotals.Output != 690 || allTotals.CacheRead != 700 || allTotals.CacheWrite != 50 || allTotals.CacheWrite1h != 20 || math.Abs(allTotals.Cost-0.20) > 1e-9 {
-		t.Fatalf("迁移后总计不一致: %+v %v", allTotals, err)
+		t.Fatalf("总计不一致: %+v %v", allTotals, err)
 	}
 	// 非整15分钟边界查询必须与精确事件完全一致
 	edgeTotals, err := store.Totals(ctx, nil, t1.Add(-time.Second), t1.Add(time.Second))
@@ -381,10 +493,10 @@ INSERT INTO scan_meta(name,value) VALUES('opencode',12345);`,
 			t.Fatalf("跨日对话在单日内裁剪聚合错误: %+v", item)
 		}
 	}
-	// 验证 OMP 上报费用拆分已无损迁移至 usage_cost
+	// 验证 OMP 上报费用拆分
 	ompDetail, err := store.Detail(ctx, "omp:o1")
 	if err != nil || math.Abs(ompDetail.Costs.Input-0.08) > 1e-9 || math.Abs(ompDetail.Costs.Output-0.03) > 1e-9 || math.Abs(ompDetail.Costs.CacheRead-0.01) > 1e-9 {
-		t.Fatalf("OMP上报费用迁移错误: %+v %v", ompDetail.Costs, err)
+		t.Fatalf("OMP上报费用错误: %+v %v", ompDetail.Costs, err)
 	}
 	// 验证 PopoverCosts 单次预聚合查询
 	todayCosts, weekCosts, err := store.PopoverCosts(ctx, nil, day1To, day1From, day1To.AddDate(0, 0, 1))
@@ -426,7 +538,7 @@ INSERT INTO scan_meta(name,value) VALUES('opencode',12345);`,
 	// 验证再次 Open 幂等
 	reopened, err := Open(dataDir, home)
 	if err != nil {
-		t.Fatalf("迁移后重复Open失败: %v", err)
+		t.Fatalf("重复Open失败: %v", err)
 	}
 	defer reopened.Close()
 	checkTotals, err := reopened.Totals(ctx, nil, time.UnixMilli(0), t3.Add(time.Hour))

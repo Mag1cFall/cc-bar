@@ -778,8 +778,8 @@ function Data() {
         onOpenChange={setConfirmRebuild}
         title={tr('Recalculate historical usage?', '重新计算历史用量？')}
         description={tr(
-          'All local records will be rescanned and repriced.',
-          '将重新扫描全部本地记录并计算费用',
+          'Existing logs will be rescanned and repriced. History whose logs were deleted is kept.',
+          '将重新扫描现存日志并计算费用，源日志已删除的历史记录会保留',
         )}
         footer={
           <>

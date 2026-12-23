@@ -44,6 +44,15 @@ func TestDesktopLoginReady(t *testing.T) {
 			t.Fatal("不同账号或不完整的 Code 登录被接受")
 		}
 	}
+	valid, expired := time.Now().Add(time.Hour), time.Now().Add(-time.Hour)
+	credential.RefreshToken, credential.ExpiresAt = "", &valid
+	if !desktopLoginReady(directory, credential) {
+		t.Fatal("有效期内不带刷新令牌的登录被拒绝")
+	}
+	credential.ExpiresAt = &expired
+	if desktopLoginReady(directory, credential) {
+		t.Fatal("已过期且不可刷新的登录被接受")
+	}
 }
 
 // TestDesktopCookiePersistence 验证 Cookie 锁定时按真实刷盘与日志状态推进
@@ -97,7 +106,7 @@ func TestDesktopCookiePersistence(t *testing.T) {
 	}
 }
 
-// TestDesktopCheckpointReuse 验证再次保存已知账号直接复用资料且保留完整会话
+// TestDesktopCheckpointReuse 验证再次保存已知账号直接复用资料，登录到期后仍保留账号
 func TestDesktopCheckpointReuse(t *testing.T) {
 	root := t.TempDir()
 	directory := filepath.Join(root, "desktop")
@@ -119,7 +128,10 @@ func TestDesktopCheckpointReuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cache, err := json.Marshal(map[string]any{"acct:cached-account|" + providers.ClaudeOAuthClientID + ":cached-org:user:profile user:inference": map[string]any{"token": "cached-access", "refreshToken": "cached-refresh", "expiresAt": time.Now().Add(time.Hour).UnixMilli()}})
+	cache, err := json.Marshal(map[string]any{
+		"acct:cached-account|" + providers.ClaudeOAuthClientID + ":cached-org:user:profile user:inference":                  map[string]any{"token": "cached-access", "refreshToken": "cached-refresh", "expiresAt": time.Now().Add(time.Hour).UnixMilli()},
+		"acct:cached-account|" + providers.ClaudeOAuthClientID + ":cached-org:user:inference user:profile user:file_upload": map[string]any{"token": "everyday-access", "refreshToken": "", "expiresAt": time.Now().AddDate(1, 0, 0).UnixMilli()},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,6 +156,18 @@ func TestDesktopCheckpointReuse(t *testing.T) {
 		t.Fatal("复用账号资料或完整会话状态有误")
 	}
 	t.Logf("已知账号完整保存耗时=%s", time.Since(started))
+	expired := time.Now().Add(-time.Hour)
+	if err := store.writeDesktopClaude(*saved, &model.Credential{
+		AccessToken: "everyday-access", Scopes: []string{"user:profile", "user:inference"}, ExpiresAt: &expired, AccountUUID: saved.AccountUUID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.prunePartialClaude(); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.claude) != 1 || !store.savedDesktopSession(*saved) || store.HasDesktopSession(*saved) {
+		t.Fatal("登录到期的账号应保留，并在重新登录前不可切换")
+	}
 }
 
 // seedLoginCookies 建立测试账号的原生 Cookie 数据库

@@ -5,17 +5,22 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/Mag1cFall/cc-bar/internal/model"
 	"github.com/Mag1cFall/cc-bar/internal/providers"
 )
 
-// hasCompleteCodeLogin 检查可刷新且具备 Code 与账号查询权限的登录
+// hasCodeLogin 检查登录是否具备 Code 与账号查询权限
+func hasCodeLogin(credential *model.Credential) bool {
+	return credential != nil && credential.AccessToken != "" &&
+		slices.Contains(credential.Scopes, "user:inference") && slices.Contains(credential.Scopes, "user:profile")
+}
+
+// hasCompleteCodeLogin 检查具备所需权限，且可刷新或仍在有效期内的登录
 func hasCompleteCodeLogin(credential *model.Credential) bool {
-	if credential == nil || credential.AccessToken == "" || credential.RefreshToken == "" {
-		return false
-	}
-	return slices.Contains(credential.Scopes, "user:inference") && slices.Contains(credential.Scopes, "user:profile")
+	return hasCodeLogin(credential) &&
+		(credential.RefreshToken != "" || credential.ExpiresAt != nil && credential.ExpiresAt.After(time.Now()))
 }
 
 // writeDesktopClaude 写入独立账号的 Code 凭据与身份

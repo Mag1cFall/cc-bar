@@ -34,7 +34,7 @@ jobs:
       - name: EXE 构建与关键行为检查
         shell: pwsh
         run: |
-          $version = '0.1.8'
+          $version = '0.2.0'
           if ($env:GITHUB_REF_TYPE -eq 'tag') { $version = $env:GITHUB_REF_NAME.TrimStart('v') }
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -51,11 +51,10 @@ jobs:
           $env:CGO_ENABLED = '0'
           $env:GOOS = 'windows'
           $targets = @(
-            @{ Architecture = 'amd64'; Filename = 'CCBar.exe'; URL = 'https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/0b89c3a3-0043-4746-b39e-65830da7744d/Microsoft.WebView2.FixedVersionRuntime.154.0.4258.53.x64.cab' },
-            @{ Architecture = 'arm64'; Filename = 'CCBar-arm64.exe'; URL = 'https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/dc564291-b964-4df6-82ac-3079d17698cb/Microsoft.WebView2.FixedVersionRuntime.154.0.4258.53.arm64.cab' }
+            @{ Architecture = 'amd64'; Filename = 'CCBar.exe' },
+            @{ Architecture = 'arm64'; Filename = 'CCBar-arm64.exe' }
           )
           foreach ($target in $targets) {
-            Invoke-WebRequest -Uri $target.URL -OutFile internal/browser/runtime.cab
             $info.info['0409'].OriginalFilename = $target.Filename
             $info | ConvertTo-Json -Depth 8 | Set-Content dist/version.json -Encoding utf8NoBOM
             & $wails generate syso -arch $target.Architecture -icon dist/icon.ico -manifest cmd/ccbar/windows.manifest -info dist/version.json -out "cmd/ccbar/rsrc_windows_$($target.Architecture).syso"

@@ -429,8 +429,8 @@ func TestInstalledDesktopRead(t *testing.T) {
 			}
 		}
 	}
-	if !web || credential.RefreshToken == "" {
-		t.Fatalf("Desktop 登录未包含完整授权: 网页=%t Code刷新凭据=%t", web, credential.RefreshToken != "")
+	if !web || !hasCompleteCodeLogin(credential) {
+		t.Fatalf("Desktop 登录未包含完整授权: 网页=%t Code=%t", web, hasCompleteCodeLogin(credential))
 	}
 	t.Logf("安装=%s 网页=%t Code=%t 身份匹配=%t 邮箱已读取=%t", filepath.Base(filepath.Dir(desktop.Executable)), web, credential.Source == "Claude Desktop Code", credential.AccountUUID == desktopIdentity(desktop.Directory), credential.Email != "")
 	if os.Getenv("CCBAR_LIVE_SWITCH") != "1" {

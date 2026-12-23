@@ -3,8 +3,11 @@ package accounts
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/Mag1cFall/cc-bar/internal/providers"
@@ -118,21 +121,23 @@ func syncDesktopCodeHistory(directory string, selected ClaudeProfile, profiles [
 			continue
 		}
 		var record struct {
-			CLISessionID  string `json:"cliSessionId"`
-			RemoteTarget  any    `json:"remoteTarget"`
-			SSHConfig     any    `json:"sshConfig"`
-			MovedToCloud  any    `json:"movedToCloud"`
-			BridgeSession any    `json:"bridgeSessionId"`
+			CLISessionID string `json:"cliSessionId"`
+			RemoteTarget any    `json:"remoteTarget"`
+			SSHConfig    any    `json:"sshConfig"`
+			MovedToCloud any    `json:"movedToCloud"`
 		}
 		if err := json.Unmarshal(data, &record); err != nil {
 			return err
 		}
-		if record.CLISessionID == "" || record.RemoteTarget != nil || record.SSHConfig != nil || record.MovedToCloud != nil || record.BridgeSession != nil {
+		if record.CLISessionID == "" || record.RemoteTarget != nil || record.SSHConfig != nil || record.MovedToCloud != nil {
 			continue
 		}
 		if info, err := os.Lstat(destination); err == nil && !info.Mode().IsRegular() {
 			return errors.New("Desktop Code 目标会话文件包含链接")
 		} else if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if data, err = keepRemoteSessions(data, destination); err != nil {
 			return err
 		}
 		if err := providers.WriteBytes(destination, data); err != nil {
@@ -144,4 +149,116 @@ func syncDesktopCodeHistory(directory string, selected ClaudeProfile, profiles [
 		}
 	}
 	return nil
+}
+
+// keepRemoteSessions 去掉来源账号的远程会话编号并保留目标账号自己的编号
+func keepRemoteSessions(data []byte, destination string) ([]byte, error) {
+	var record map[string]json.RawMessage
+	if err := json.Unmarshal(data, &record); err != nil {
+		return nil, err
+	}
+	var source, target struct {
+		IDs []string `json:"bridgeSessionIds"`
+	}
+	if err := json.Unmarshal(data, &source); err != nil {
+		return nil, err
+	}
+	if previous, err := os.ReadFile(destination); err == nil {
+		if err := json.Unmarshal(previous, &target); err != nil {
+			return nil, err
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	own := slices.DeleteFunc(target.IDs, func(id string) bool { return slices.Contains(source.IDs, id) })
+	delete(record, "bridgeSessionIds")
+	if len(own) > 0 {
+		encoded, err := json.Marshal(own)
+		if err != nil {
+			return nil, err
+		}
+		record["bridgeSessionIds"] = encoded
+	}
+	return json.Marshal(record)
+}
+
+// syncDesktopTasks 将切出账号的计划任务带到目标账号，只删除切出账号曾有且已删掉的任务
+func (store *Store) syncDesktopTasks(directory string, from, to ClaudeProfile) error {
+	read := func(profile ClaudeProfile) (string, map[string]json.RawMessage, []json.RawMessage, error) {
+		root, err := desktopCodeDirectory(directory, profile)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		path := filepath.Join(root, "scheduled-tasks.json")
+		data, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
+			return path, nil, nil, nil
+		}
+		if err != nil {
+			return "", nil, nil, err
+		}
+		var file map[string]json.RawMessage
+		var tasks []json.RawMessage
+		if err := json.Unmarshal(data, &file); err != nil {
+			return "", nil, nil, fmt.Errorf("读取计划任务: %w", err)
+		}
+		if raw := file["scheduledTasks"]; raw != nil {
+			if err := json.Unmarshal(raw, &tasks); err != nil {
+				return "", nil, nil, fmt.Errorf("读取计划任务: %w", err)
+			}
+		}
+		return path, file, tasks, nil
+	}
+	_, file, tasks, err := read(from)
+	if err != nil || file == nil {
+		return err
+	}
+	path, _, existing, err := read(to)
+	if err != nil {
+		return err
+	}
+	knownPath := filepath.Join(store.dataDir, "desktop-tasks.json")
+	known := map[string]map[string]bool{}
+	if data, err := os.ReadFile(knownPath); err == nil {
+		if err := json.Unmarshal(data, &known); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	identity := func(task json.RawMessage) string {
+		var value struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(task, &value)
+		return value.ID
+	}
+	for _, profile := range []ClaudeProfile{from, to} {
+		if known[profile.AccountUUID] == nil {
+			known[profile.AccountUUID] = map[string]bool{}
+		}
+	}
+	source, target := known[from.AccountUUID], known[to.AccountUUID]
+	present := map[string]bool{}
+	for _, task := range tasks {
+		present[identity(task)] = true
+	}
+	for _, task := range existing {
+		if id := identity(task); !present[id] && !source[id] {
+			tasks = append(tasks, task)
+			target[id] = true
+		}
+	}
+	maps.Copy(source, present)
+	maps.Copy(target, source)
+	if tasks == nil {
+		tasks = []json.RawMessage{}
+	}
+	if file["scheduledTasks"], err = json.Marshal(tasks); err != nil {
+		return err
+	}
+	if err := providers.WriteJSON(path, file); err != nil {
+		return err
+	}
+	return providers.WriteJSON(knownPath, known)
 }

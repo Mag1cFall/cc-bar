@@ -96,6 +96,7 @@ func ompParent(path string, roots []string, headers map[string]string) string {
 				continue
 			}
 			id, _, _ := harnessHeader(parentFile)
+			id = coalesce(id, sessionUUID.FindString(filepath.Base(directory)))
 			headers[parentFile] = id
 			if id != "" {
 				return id

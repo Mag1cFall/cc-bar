@@ -307,6 +307,11 @@ func (store *Store) finishClaudeLogin(attempt *loginAttempt, credential *model.C
 		if err := syncDesktopCodeHistory(attempt.desktop.Directory, profile, store.ListClaude()); err != nil {
 			return err
 		}
+		if attempt.previous != nil && attempt.previous.ID != profile.ID {
+			if err := store.syncDesktopTasks(attempt.desktop.Directory, *attempt.previous, profile); err != nil {
+				return err
+			}
+		}
 		if err := attempt.desktop.launch(); err != nil {
 			return err
 		}

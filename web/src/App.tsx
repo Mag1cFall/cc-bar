@@ -1,4 +1,13 @@
-import { startTransition, useEffect, useEffectEvent, useRef, useState, type ReactNode } from 'react'
+import {
+  lazy,
+  startTransition,
+  Suspense,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
 import { flushSync } from 'react-dom'
 import { Events } from '@wailsio/runtime'
 import { ChartColumn, Gauge, History, List, LoaderCircle, UserRound } from 'lucide-react'
@@ -13,9 +22,10 @@ import Accounts from './Accounts'
 import MiniWindows from './MiniWindows'
 import Onboarding from './Onboarding'
 import Settings from './Settings'
-import Statistics from './Statistics'
 import ThemeToggle from './ThemeToggle'
 import WindowControls from './WindowControls'
+
+const Statistics = lazy(() => import('./Statistics'))
 
 const settingPages = ['services', 'claude-accounts', 'appearance', 'data', 'general']
 
@@ -281,11 +291,13 @@ export default function App() {
           </aside>
           <main className="main-content">
             <div hidden={settingsActive}>
-              <Statistics
-                page={statisticsPage}
-                service={selectedService}
-                active={!settingsActive && visible}
-              />
+              <Suspense>
+                <Statistics
+                  page={statisticsPage}
+                  service={selectedService}
+                  active={!settingsActive && visible}
+                />
+              </Suspense>
             </div>
             {page === 'claude-accounts' ? <Accounts /> : settingsActive ? <Settings page={page} /> : null}
           </main>

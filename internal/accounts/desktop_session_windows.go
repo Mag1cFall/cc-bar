@@ -1,8 +1,11 @@
 package accounts
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -221,7 +224,37 @@ foreach ($process in $closing) {
 		return fmt.Errorf("关闭 Claude Desktop: %w %s", err, strings.TrimSpace(string(output)))
 	}
 	desktop.ProcessID = 0
-	return nil
+	return commitDesktopJournal(desktop.Directory)
+}
+
+// commitDesktopJournal 按 Desktop 的启动规则提交退出时遗留的最后一次设置保存
+//
+// 日志首行为「内容摘要 基准摘要 备用基准摘要」，摘要不符时 Desktop 会丢弃该日志
+func commitDesktopJournal(directory string) error {
+	path := filepath.Join(directory, "config.json")
+	journal, err := os.ReadFile(path + ".journal")
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("读取 Desktop 设置日志: %w", err)
+	}
+	current, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	digest := func(data []byte) string {
+		sum := sha256.Sum256(data)
+		return hex.EncodeToString(sum[:])
+	}
+	header, data, _ := bytes.Cut(journal, []byte("\n"))
+	fields := strings.Split(string(header), " ")
+	if fields[0] == digest(data) && slices.Contains(fields[1:], digest(current)) && json.Valid(data) {
+		if err := providers.WriteBytes(path, data); err != nil {
+			return err
+		}
+	}
+	return os.Remove(path + ".journal")
 }
 
 // launch 直接运行原 Desktop 可执行文件并沿用其原生登录入口

@@ -40,13 +40,13 @@ type Store struct {
 	OnChanged     func()
 }
 
-// Open 打开或无损升级用量数据库并初始化连接参数与内存字典
+// Open 打开用量数据库并初始化连接参数与内存字典
 func Open(dataDir, home string) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return nil, err
 	}
 	dbPath := filepath.Join(dataDir, "usage.db")
-	if err := migrateIfNeeded(dbPath); err != nil {
+	if err := checkSchema(dbPath); err != nil {
 		return nil, err
 	}
 	fresh := false
@@ -57,7 +57,7 @@ func Open(dataDir, home string) (*Store, error) {
 		"busy_timeout(10000)",
 		"journal_mode(WAL)",
 		"synchronous(NORMAL)",
-		"cache_size(-32768)",
+		"cache_size(-8192)",
 		"temp_store(MEMORY)",
 		"mmap_size(268435456)",
 		"wal_autocheckpoint(1000)",
@@ -73,11 +73,11 @@ func Open(dataDir, home string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(4)
-	if _, err = db.Exec(schemaV2Tables); err != nil {
+	if _, err = db.Exec(schemaTables); err != nil {
 		db.Close()
 		return nil, err
 	}
-	if _, err = db.Exec(schemaV2IndexesAndTriggers); err != nil {
+	if _, err = db.Exec(schemaIndexesAndTriggers); err != nil {
 		db.Close()
 		return nil, err
 	}

@@ -150,6 +150,9 @@ func isRelevantLogEvent(path string) bool {
 	return false
 }
 
+// watchBuffer 是每个监听目录的事件缓冲，溢出时由 watcher.Errors 触发扫描
+var watchBuffer = fsnotify.WithBufferSize(4096)
+
 func (service *Service) watchLogs() {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
@@ -169,11 +172,12 @@ func (service *Service) watchLogs() {
 		roots = append(roots, usage.SessionRoots(service.home, app)...)
 	}
 	roots = append(roots, usage.AntigravityRoots(service.home)...)
+	// watchDirectory 须在事件循环之外调用，事件积压时 watcher.Add 会等待循环取走事件
 	watchDirectory := func(root string) {
 		parent := root
 		for {
 			if _, err := os.Stat(parent); err == nil {
-				_ = watcher.Add(parent)
+				_ = watcher.AddWith(parent, watchBuffer)
 				break
 			} else if !os.IsNotExist(err) || filepath.Dir(parent) == parent {
 				return
@@ -188,14 +192,16 @@ func (service *Service) watchLogs() {
 				if path != root && ignoredWatchDirs[strings.ToLower(entry.Name())] {
 					return fs.SkipDir
 				}
-				_ = watcher.Add(path)
+				_ = watcher.AddWith(path, watchBuffer)
 			}
 			return nil
 		})
 	}
-	for _, root := range roots {
-		watchDirectory(root)
-	}
+	go func() {
+		for _, root := range roots {
+			watchDirectory(root)
+		}
+	}()
 	for {
 		select {
 		case <-service.ctx.Done():
@@ -224,8 +230,10 @@ func (service *Service) watchLogs() {
 			if event.Has(fsnotify.Create) {
 				if info, statErr := os.Stat(event.Name); statErr == nil && info.IsDir() {
 					if !ignoredWatchDirs[strings.ToLower(filepath.Base(event.Name))] {
-						watchDirectory(event.Name)
-						service.dirty.Store(true)
+						go func() {
+							watchDirectory(event.Name)
+							service.dirty.Store(true)
+						}()
 					}
 					continue
 				}

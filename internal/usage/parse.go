@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -473,7 +474,10 @@ func (store *Store) parseClaudeLine(line []byte, state *scanState) *model.UsageR
 	state.AllChain = &all
 	state.Branch = coalesce(state.Branch, rec.GitBranch)
 	if cwd != "" {
-		state.Candidates[session] = append(state.Candidates[session], projectCandidate{Path: cwd, Sidechain: sidechain})
+		candidate := projectCandidate{Path: cwd, Sidechain: sidechain}
+		if !slices.Contains(state.Candidates[session], candidate) {
+			state.Candidates[session] = append(state.Candidates[session], candidate)
+		}
 	}
 	if rec.Message.StopReason == "" {
 		return nil

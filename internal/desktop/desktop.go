@@ -26,20 +26,20 @@ type Host struct {
 	service         *app.Service
 	main            *application.WebviewWindow
 	popover         *application.WebviewWindow
+	hudMu           sync.Mutex
 	hud             *application.WebviewWindow
 	tray            *application.SystemTray
 	lastMenu        string
 	menuMu          sync.Mutex
 	ready           atomic.Bool
 	mainReady       atomic.Bool
-	hudReady        atomic.Bool
 	openOnReady     atomic.Bool
 	popoverClosedAt atomic.Int64
 	background      application.RGBA
 }
 
 // Run 运行内嵌前端的单实例桌面应用
-func Run(service *app.Service, logger *slog.Logger, browserPath string, closeProgress func()) error {
+func Run(service *app.Service, logger *slog.Logger) error {
 	assets, err := web.Assets()
 	if err != nil {
 		return err
@@ -49,7 +49,6 @@ func Run(service *app.Service, logger *slog.Logger, browserPath string, closePro
 	backgroundLaunch := settings.DidCompleteOnboarding && hasBackgroundArgument(os.Args[1:])
 	host.openOnReady.Store(!backgroundLaunch)
 	windows := platformOptions(service)
-	windows.WebviewBrowserPath = browserPath
 	windows.AdditionalBrowserArgs = []string{"--disk-cache-size=33554432"}
 	if port := os.Getenv("CCBAR_DEBUG_PORT"); port != "" {
 		if number, parseErr := strconv.Atoi(port); parseErr == nil && number > 1024 && number < 65536 {
@@ -67,7 +66,6 @@ func Run(service *app.Service, logger *slog.Logger, browserPath string, closePro
 		LogLevel:    slog.LevelWarn,
 		ErrorHandler: func(err error) {
 			logger.Error("界面错误", "error", err)
-			closeProgress()
 			ReportStartupError(err)
 		},
 		SingleInstance: &application.SingleInstanceOptions{
@@ -85,6 +83,13 @@ func Run(service *app.Service, logger *slog.Logger, browserPath string, closePro
 		},
 		OnShutdown: func() { service.Stop() },
 	})
+	if err := ensureWebView2(func() bool {
+		version, _ := host.application.Env.Info().PlatformInfo["WebView2"].(string)
+		return version != ""
+	}, confirmMessage, webview2URL); err != nil {
+		return err
+	}
+	removeBundledRuntime(service.DataDirectory())
 	service.AttachDesktop(host)
 	host.background = windowBackground(settings.Theme)
 	width, height := 1600, 1100
@@ -110,7 +115,6 @@ func Run(service *app.Service, logger *slog.Logger, browserPath string, closePro
 		if host.openOnReady.Load() {
 			host.PresentMain()
 		}
-		closeProgress()
 	})
 	host.popover = host.application.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name: "popover", Title: "CCBar", URL: "/?window=popover", Width: 360, Height: 520,
@@ -124,17 +128,6 @@ func Run(service *app.Service, logger *slog.Logger, browserPath string, closePro
 			host.popoverClosedAt.Store(time.Now().UnixNano())
 			hideSurface(host.popover)
 		}
-	})
-	host.hud = host.application.Window.NewWithOptions(application.WebviewWindowOptions{
-		Name: "hud", Title: "CCBar HUD", URL: "/?window=hud", Width: 180, Height: 150,
-		Frameless: true, DisableResize: true, AlwaysOnTop: true, Hidden: true,
-		Windows:        application.WindowsWindow{HiddenOnTaskbar: true, ExStyle: 0x08000000, WindowDidMoveDebounceMS: 250},
-		BackgroundType: application.BackgroundTypeTransparent,
-	})
-	host.hud.OnWindowEvent(events.Windows.WindowEndMove, func(*application.WindowEvent) { host.persistHudPosition() })
-	host.hud.OnWindowEvent(events.Common.WindowRuntimeReady, func(*application.WindowEvent) {
-		host.hudReady.Store(true)
-		host.applyHUD(host.service.GetSnapshot().Settings)
 	})
 	host.tray = host.application.SystemTray.New()
 	host.tray.SetIcon(appIcon())
@@ -289,45 +282,60 @@ func (host *Host) togglePopover() {
 
 // ApplySettings 更新登录启动与悬浮窗显示
 func (host *Host) ApplySettings(settings model.Settings) error {
+	host.applyHUD(settings)
 	if err := setLaunchAtLogin(settings.LaunchAtLogin); err != nil {
 		return err
-	}
-	if host.hudReady.Load() {
-		host.applyHUD(settings)
 	}
 	host.Changed()
 	return nil
 }
 
-// applyHUD 在悬浮窗创建完成后应用位置与可见状态
+// applyHUD 按设置创建或关闭悬浮窗，关闭后释放其页面进程
 func (host *Host) applyHUD(settings model.Settings) {
-	if settings.FloatingEnabled {
-		if settings.HudLeft != nil && settings.HudTop != nil {
-			host.hud.SetPosition(int(*settings.HudLeft), int(*settings.HudTop))
-		} else {
-			host.placeHud()
+	host.hudMu.Lock()
+	defer host.hudMu.Unlock()
+	if !settings.FloatingEnabled {
+		if host.hud != nil {
+			host.hud.Close()
+			host.hud = nil
 		}
-		host.hud.Show()
-		setSurfaceVisibility(host.hud, true)
-	} else {
-		host.hud.Hide()
-		setSurfaceVisibility(host.hud, false)
+		return
 	}
+	if host.hud != nil {
+		return
+	}
+	hud := host.application.Window.NewWithOptions(application.WebviewWindowOptions{
+		Name: "hud", Title: "CCBar HUD", URL: "/?window=hud", Width: 208, Height: 150,
+		Frameless: true, DisableResize: true, AlwaysOnTop: true, Hidden: true,
+		Windows:        application.WindowsWindow{HiddenOnTaskbar: true, ExStyle: 0x08000000, WindowDidMoveDebounceMS: 250},
+		BackgroundType: application.BackgroundTypeTransparent,
+	})
+	host.hud = hud
+	hud.OnWindowEvent(events.Windows.WindowEndMove, func(*application.WindowEvent) { host.persistHudPosition(hud) })
+	hud.OnWindowEvent(events.Common.WindowRuntimeReady, func(*application.WindowEvent) {
+		if settings := host.service.GetSnapshot().Settings; settings.HudLeft != nil && settings.HudTop != nil {
+			hud.SetPosition(int(*settings.HudLeft), int(*settings.HudTop))
+		} else {
+			placeHud(hud)
+		}
+		hud.Show()
+		setSurfaceVisibility(hud, true)
+	})
 }
 
-func (host *Host) placeHud() {
-	screen, err := host.hud.GetScreen()
+func placeHud(hud *application.WebviewWindow) {
+	screen, err := hud.GetScreen()
 	if err != nil || screen == nil {
 		return
 	}
-	width, height := host.hud.Size()
-	host.hud.SetPosition(screen.WorkArea.X+screen.WorkArea.Width-width-16, screen.WorkArea.Y+screen.WorkArea.Height-height-16)
+	width, height := hud.Size()
+	hud.SetPosition(screen.WorkArea.X+screen.WorkArea.Width-width-16, screen.WorkArea.Y+screen.WorkArea.Height-height-16)
 }
 
-func (host *Host) persistHudPosition() {
-	x, y := host.hud.Position()
-	width, height := host.hud.Size()
-	if screen, err := host.hud.GetScreen(); err == nil && screen != nil {
+func (host *Host) persistHudPosition(hud *application.WebviewWindow) {
+	x, y := hud.Position()
+	width, height := hud.Size()
+	if screen, err := hud.GetScreen(); err == nil && screen != nil {
 		area := screen.WorkArea
 		left, right := area.X+8, area.X+area.Width-width-8
 		top, bottom := area.Y+8, area.Y+area.Height-height-8
@@ -346,7 +354,7 @@ func (host *Host) persistHudPosition() {
 		x = max(area.X, min(x, area.X+area.Width-width))
 		y = max(area.Y, min(y, area.Y+area.Height-height))
 	}
-	host.hud.SetPosition(x, y)
+	hud.SetPosition(x, y)
 	_ = host.service.SetHudPosition(float64(x), float64(y))
 }
 

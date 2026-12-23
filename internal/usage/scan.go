@@ -9,12 +9,16 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"iter"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Mag1cFall/cc-bar/internal/model"
@@ -212,29 +216,15 @@ func (store *Store) Scan(ctx context.Context, rebuild bool) (scanErr error) {
 			return dirty[i].path < dirty[j].path
 		})
 		baseCompleted := addProgress(len(dirty))
-		for index, file := range dirty {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			changed, convChanged, fileErr := store.scanJSONL(ctx, file)
-			if fileErr != nil {
-				problems = append(problems, fmt.Errorf("%s: %w", file.path, fileErr))
-			}
-			if changed {
-				mutated = true
-				convsMutated = true
-				if file.app == model.UsageClaude {
-					claudeMutated = true
-				}
-			}
-			if convChanged {
-				if file.app == model.UsageCodex {
-					codexConvChanged = true
-				} else if file.app == model.UsageClaude {
-					claudeConvChanged = true
-				}
-			}
-			setProgress(baseCompleted+index+1, (index+1)%30 == 0)
+		result, err := store.scanLogs(ctx, dirty, func(completed int) { setProgress(baseCompleted+completed, true) })
+		mutated = mutated || len(result.changed) > 0
+		convsMutated = convsMutated || len(result.changed) > 0
+		claudeMutated = result.changed[model.UsageClaude]
+		codexConvChanged = result.conversations[model.UsageCodex]
+		claudeConvChanged = result.conversations[model.UsageClaude]
+		problems = append(problems, result.problems...)
+		if err != nil {
+			return errors.Join(append(problems, err)...)
 		}
 	}
 
@@ -276,31 +266,102 @@ func (store *Store) Scan(ctx context.Context, rebuild bool) (scanErr error) {
 			mutated = true
 		}
 	}
+	if rebuild {
+		if _, err := store.repriceAll(ctx); err != nil {
+			problems = append(problems, err)
+		}
+	}
 	return errors.Join(problems...)
 }
 
-// resetLocalData 保留远端Cursor记录并快速清空本地日志衍生数据
+// resetLocalData 清空可从现存日志重新得到的数据，保留 Cursor 记录与来源已删除的历史
+//
+// OpenCode 的全部会话共用一个数据库文件，文件存在不代表会话仍在，其记录由重扫原位更新
 func (store *Store) resetLocalData(ctx context.Context) error {
 	tx, err := store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, "CREATE TEMP TABLE present_path(path TEXT PRIMARY KEY) WITHOUT ROWID"); err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT path FROM usage_source UNION SELECT path FROM scan_file UNION SELECT path FROM scan_candidate")
+	if err != nil {
+		return err
+	}
+	var present []string
+	for rows.Next() {
+		var path string
+		if err = rows.Scan(&path); err != nil {
+			rows.Close()
+			return err
+		}
+		file := path
+		if path == "imported-backfill" {
+			file = store.importedPath()
+		}
+		// 无法确认已删除的来源按保留处理，避免磁盘暂时不可用时丢失历史
+		if _, statErr := os.Stat(file); statErr == nil {
+			present = append(present, path)
+		}
+	}
+	err = errors.Join(rows.Err(), rows.Close())
+	if err != nil {
+		return err
+	}
+	insert, err := tx.PrepareContext(ctx, "INSERT INTO present_path(path) VALUES(?)")
+	if err != nil {
+		return err
+	}
+	defer insert.Close()
+	for _, path := range present {
+		if _, err = insert.ExecContext(ctx, path); err != nil {
+			return err
+		}
+	}
 	stmts := []string{
 		"DROP TRIGGER IF EXISTS usage_ad",
-		"DELETE FROM usage_cost WHERE usage_id IN (SELECT id FROM usage WHERE app<>2)",
-		"DELETE FROM usage WHERE app<>2",
+		"CREATE TEMP TABLE reset_conv AS SELECT DISTINCT conv_id FROM usage WHERE app NOT IN (2,4) AND source_id IN (SELECT id FROM usage_source WHERE path IN (SELECT path FROM present_path))",
+		"DELETE FROM usage WHERE app NOT IN (2,4) AND source_id IN (SELECT id FROM usage_source WHERE path IN (SELECT path FROM present_path))",
+		"DELETE FROM usage_cost WHERE usage_id NOT IN (SELECT id FROM usage)",
 		"DELETE FROM usage_rollup WHERE app<>2",
-		"DELETE FROM conv_summary WHERE app<>2",
-		"DELETE FROM scan_file",
+		`INSERT INTO usage_rollup(bucket,app,model_id,speed_id,input,output,cache_read,cache_write,cache_write_1h,requests,cost)
+ SELECT time/900000,app,model_id,speed_id,SUM(input),SUM(output),SUM(cache_read),SUM(cache_write),SUM(cache_write_1h),COUNT(*),COALESCE(SUM(cost),0)
+ FROM usage WHERE app<>2 GROUP BY time/900000,app,model_id,speed_id`,
+		"DELETE FROM scan_file WHERE path IN (SELECT path FROM present_path)",
+		"DELETE FROM scan_candidate WHERE path IN (SELECT path FROM present_path)",
 		"DELETE FROM scan_meta WHERE name NOT LIKE 'cursor:%' AND name NOT LIKE 'cursor-coverage:%'",
-		"DELETE FROM conversation",
-		"DELETE FROM scan_candidate",
 		"DELETE FROM scan_blob",
-		schemaV2IndexesAndTriggers,
+		"DELETE FROM conversation WHERE id NOT IN (SELECT name FROM usage_conv WHERE id IN (SELECT conv_id FROM usage))",
+		schemaIndexesAndTriggers,
 	}
 	for _, stmt := range stmts {
 		if _, err = tx.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	touched := map[int64]struct{}{}
+	convs, err := tx.QueryContext(ctx, "SELECT conv_id FROM reset_conv")
+	if err != nil {
+		return err
+	}
+	for convs.Next() {
+		var id int64
+		if err = convs.Scan(&id); err != nil {
+			convs.Close()
+			return err
+		}
+		touched[id] = struct{}{}
+	}
+	if err = errors.Join(convs.Err(), convs.Close()); err != nil {
+		return err
+	}
+	if err = refreshConvSummaries(ctx, tx, touched); err != nil {
+		return err
+	}
+	for _, table := range []string{"present_path", "reset_conv"} {
+		if _, err = tx.ExecContext(ctx, "DROP TABLE temp."+table); err != nil {
 			return err
 		}
 	}
@@ -351,22 +412,135 @@ func saveState(ctx context.Context, tx *sql.Tx, path string, state scanState, in
 	return saveStateStamp(ctx, tx, path, state, fileStamp{length: info.Size(), modified: fileTicks(info)})
 }
 
-// scanJSONL 读取新增完整行并在文件重写时重新解析该来源
-func (store *Store) scanJSONL(ctx context.Context, file scanFile) (bool, bool, error) {
-	info := file.info
-	if info == nil {
-		var err error
-		info, err = os.Stat(file.path)
-		if err != nil {
-			return false, false, err
+const (
+	scanBatchFiles = 256
+	scanBatchRows  = 20000
+)
+
+// parsedLog 是单个日志文件新增部分的解析结果
+type parsedLog struct {
+	file  scanFile
+	state scanState
+	rows  []model.UsageRow
+	reset bool
+	same  bool
+	err   error
+}
+
+// scanLogsResult 按来源汇总已提交的变更
+type scanLogsResult struct {
+	changed, conversations map[model.UsageApp]bool
+	problems               []error
+}
+
+// inOrder 并行处理各项并按原顺序产出结果，停止迭代时取消并等待未完成的工作
+func inOrder[T, R any](ctx context.Context, items []T, work func(context.Context, T) R) iter.Seq[R] {
+	return func(yield func(R) bool) {
+		ctx, cancel := context.WithCancel(ctx)
+		var workers sync.WaitGroup
+		defer workers.Wait()
+		defer cancel()
+		queue := make(chan chan R, min(8, max(1, runtime.NumCPU()/2)))
+		workers.Go(func() {
+			defer close(queue)
+			for _, item := range items {
+				slot := make(chan R, 1)
+				select {
+				case queue <- slot:
+				case <-ctx.Done():
+					return
+				}
+				workers.Go(func() { slot <- work(ctx, item) })
+			}
+		})
+		for slot := range queue {
+			if !yield(<-slot) {
+				return
+			}
 		}
 	}
+}
+
+// scanLogs 并行解析日志并按文件顺序分批写入
+//
+// 去重由先写入的文件决定归属，写入顺序须与 files 一致
+func (store *Store) scanLogs(ctx context.Context, files []scanFile, progress func(int)) (scanLogsResult, error) {
+	result := scanLogsResult{changed: map[model.UsageApp]bool{}, conversations: map[model.UsageApp]bool{}}
+	var batch *writeBatch
+	changed, conversations := map[model.UsageApp]bool{}, map[model.UsageApp]bool{}
+	pendingFiles, pendingRows, completed := 0, 0, 0
+	defer func() {
+		if batch != nil {
+			batch.rollback()
+		}
+	}()
+	flush := func() error {
+		if batch != nil {
+			err := batch.commit(ctx)
+			batch = nil
+			if err != nil {
+				return err
+			}
+			maps.Copy(result.changed, changed)
+			maps.Copy(result.conversations, conversations)
+		}
+		pendingFiles, pendingRows = 0, 0
+		progress(completed)
+		return nil
+	}
+	for log := range inOrder(ctx, files, store.parseLog) {
+		completed++
+		if log.err != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			result.problems = append(result.problems, fmt.Errorf("%s: %w", log.file.path, log.err))
+			continue
+		}
+		if log.same {
+			continue
+		}
+		if batch == nil {
+			var err error
+			if batch, err = store.beginWrite(ctx); err != nil {
+				return result, err
+			}
+		}
+		logChanged, conversationChanged, err := batch.saveLog(ctx, log)
+		if err != nil {
+			return result, fmt.Errorf("%s: %w", log.file.path, err)
+		}
+		if logChanged {
+			changed[log.file.app] = true
+		}
+		if conversationChanged {
+			conversations[log.file.app] = true
+		}
+		pendingFiles, pendingRows = pendingFiles+1, pendingRows+len(log.rows)
+		if pendingFiles >= scanBatchFiles || pendingRows >= scanBatchRows {
+			if err := flush(); err != nil {
+				return result, err
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	return result, flush()
+}
+
+// parseLog 从上次游标起解析单个日志文件的完整行
+func (store *Store) parseLog(ctx context.Context, file scanFile) (log parsedLog) {
+	log.file = file
 	state, err := store.loadState(ctx, file.path)
 	if err != nil {
-		return false, false, err
+		log.err = err
+		return log
 	}
+	info := file.info
 	if state.Length == info.Size() && state.Modified == fileTicks(info) {
-		return false, false, nil
+		log.same = true
+		return log
 	}
 	if file.app == model.UsageClaude {
 		state.IsSubagentPath = strings.Contains(strings.ReplaceAll(file.path, "\\", "/"), "/subagents/")
@@ -377,44 +551,41 @@ func (store *Store) scanJSONL(ctx context.Context, file scanFile) (bool, bool, e
 	}
 	input, err := os.Open(file.path)
 	if err != nil {
-		return false, false, err
+		log.err = err
+		return log
 	}
 	defer input.Close()
-	batch, err := store.beginWrite(ctx)
-	if err != nil {
-		return false, false, err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			batch.rollback()
-		}
-	}()
 	if state.Offset > info.Size() || state.Length == info.Size() {
-		if err = batch.deleteBySource(ctx, file.path); err != nil {
-			return false, false, err
-		}
-		if _, err = batch.tx.ExecContext(ctx, "DELETE FROM scan_candidate WHERE path=?", file.path); err != nil {
-			return false, false, err
-		}
+		log.reset = true
 		isSub := state.IsSubagentPath
 		state = scanState{Length: -1, Model: "unknown", Speed: "standard", IsSubagentPath: isSub, Titles: map[string]string{}, Candidates: map[string][]projectCandidate{}, Session: sessionUUID.FindString(strings.TrimSuffix(filepath.Base(file.path), ".jsonl"))}
 		state.Emitting = state.Session
 	}
 	if _, err = input.Seek(state.Offset, io.SeekStart); err != nil {
-		return false, false, err
+		log.err = err
+		return log
 	}
 	reader := bufio.NewReaderSize(input, 131072)
+	var long []byte
 	for {
-		if err = ctx.Err(); err != nil {
-			return false, false, err
+		if log.err = ctx.Err(); log.err != nil {
+			return log
 		}
-		line, readErr := reader.ReadBytes('\n')
+		line, readErr := reader.ReadSlice('\n')
+		if readErr == bufio.ErrBufferFull {
+			long = append(long[:0], line...)
+			for readErr == bufio.ErrBufferFull {
+				line, readErr = reader.ReadSlice('\n')
+				long = append(long, line...)
+			}
+			line = long
+		}
 		if readErr == io.EOF {
 			break
 		}
 		if readErr != nil {
-			return false, false, readErr
+			log.err = readErr
+			return log
 		}
 		if state.Offset+int64(len(line)) > info.Size() {
 			break
@@ -432,13 +603,34 @@ func (store *Store) scanJSONL(ctx context.Context, file scanFile) (bool, bool, e
 			if file.parent != "" {
 				row.Conversation = "omp:" + file.parent
 			}
-			if err = batch.saveUsage(ctx, *row, file.path); err != nil {
-				return false, false, err
-			}
+			log.rows = append(log.rows, *row)
 		}
 		state.Offset += int64(len(line))
 	}
-	if err = saveState(ctx, batch.tx, file.path, state, info); err != nil {
+	log.state = state
+	return log
+}
+
+// saveLog 写入单个日志文件的用量、游标与会话信息，返回用量或元数据变更及会话变更
+func (batch *writeBatch) saveLog(ctx context.Context, log parsedLog) (bool, bool, error) {
+	file, state := log.file, log.state
+	previous := batch.mutated
+	batch.mutated = false
+	defer func() { batch.mutated = batch.mutated || previous }()
+	if log.reset {
+		if err := batch.deleteBySource(ctx, file.path); err != nil {
+			return false, false, err
+		}
+		if _, err := batch.tx.ExecContext(ctx, "DELETE FROM scan_candidate WHERE path=?", file.path); err != nil {
+			return false, false, err
+		}
+	}
+	for _, row := range log.rows {
+		if err := batch.saveUsage(ctx, row, file.path); err != nil {
+			return false, false, err
+		}
+	}
+	if err := saveState(ctx, batch.tx, file.path, state, file.info); err != nil {
 		return false, false, err
 	}
 	metaChanged := false
@@ -486,10 +678,6 @@ func (store *Store) scanJSONL(ctx context.Context, file scanFile) (bool, bool, e
 		metaChanged = metaChanged || convChanged
 		convUpdated = convUpdated || convChanged
 	}
-	if err = batch.commit(ctx); err != nil {
-		return false, false, err
-	}
-	committed = true
 	return batch.mutated || metaChanged, convUpdated, nil
 }
 
@@ -561,14 +749,16 @@ func (store *Store) repriceMissing(ctx context.Context) (bool, error) {
 	return store.applyCostUpdates(ctx, updates)
 }
 
-// repriceAll 重算全部非上报费用记录并仅更新价格发生变化的条目
+// repriceAll 重算非上报费用记录并仅更新价格发生变化的条目
+//
+// OpenCode 记录不区分上报与估算费用，由扫描定价
 func (store *Store) repriceAll(ctx context.Context) (bool, error) {
 	rows, err := store.db.QueryContext(ctx, `SELECT u.id,u.app,u.conv_id,m.name,s.name,u.time,u.input,u.output,u.cache_read,u.cache_write,u.cache_write_1h,u.cost
  FROM usage u
  JOIN usage_model m ON m.id=u.model_id
  JOIN usage_speed s ON s.id=u.speed_id
  JOIN usage_source src ON src.id=u.source_id
- WHERE u.app<>2 AND s.name<>'unknown' AND src.path<>'imported-backfill'
+ WHERE u.app NOT IN (2,4) AND s.name<>'unknown' AND src.path<>'imported-backfill'
   AND NOT EXISTS (SELECT 1 FROM usage_cost uc WHERE uc.usage_id=u.id)`)
 	if err != nil {
 		return false, err
@@ -816,9 +1006,13 @@ func (store *Store) scanOpenCode(ctx context.Context, rebuild bool) (bool, error
 	return batch.mutated || metaChanged, nil
 }
 
+func (store *Store) importedPath() string {
+	return filepath.Join(store.dataDir, "imported-usage-claude-2026H1-gapfill.json")
+}
+
 // mergeImported 只在缺少本地Claude日志的日期补入历史统计
 func (store *Store) mergeImported(ctx context.Context, known map[string]fileStamp, rebuild bool) (bool, error) {
-	path := filepath.Join(store.dataDir, "imported-usage-claude-2026H1-gapfill.json")
+	path := store.importedPath()
 	info, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil

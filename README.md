@@ -26,7 +26,7 @@ CCBar 自动读取本机已登录工具的额度，以及编程工具保存的�
 | 管理 Claude 账号 | 添加账号时完成官方授权；同步 Desktop 需要已安装 Claude Desktop，启动 CLI 需要 Claude Code CLI |
 | 从源码构建 | Go 1.25+、Node.js 24、PowerShell 7 |
 
-EXE 内置 Microsoft WebView2 固定版运行库，首次启动时解压到应用数据目录，之后直接复用。无需预装 Edge 或系统 WebView2，首次启动也不需要联网。
+CCBar 是单个 EXE 的便携程序，无需安装。界面使用系统的 Microsoft WebView2 运行时，Windows 11 与多数 Windows 10 已自带；缺少时 CCBar 会询问是否从微软下载安装。
 
 ## 快速开始
 
@@ -54,7 +54,7 @@ EXE 内置 Microsoft WebView2 固定版运行库，首次启动时解压到应�
 
 点击「切换」会把该账号设为新终端的默认账号，并让 Desktop 以该账号重新打开 Chat、Cowork 和 Code。账号完成登录并保存后才能切换。点击「启动」会打开一个只使用该账号的新终端并运行 Claude Code，默认账号和 Desktop 保持不变；命令取本机终端实际解析到的 `claude`，支持 PowerShell 函数、别名和脚本。
 
-每个账号只单独保存登录凭据和账号状态，其余 CLI 配置共享，包括项目会话、历史、任务、计划、全局指令（CLAUDE.md）、技能、插件和设置；项目信任、全局偏好和 MCP 设置在各账号间同步。切换、启动或登录账号时检查共享链接，发现断开会修复；Claude Code 清理掉空的共享目录后，CCBar 会立即重建。切换时，Desktop Code 的本地会话列表会带到新账号，已删除的会话不会重新出现；Chat/Cowork 的云端记录显示所选账号自己的内容。已经打开的 CLI 终端仍使用打开时的账号。
+每个账号只单独保存登录凭据和账号状态，其余 CLI 配置共享，包括项目会话、历史、任务、计划、全局指令（CLAUDE.md）、技能、插件和设置；项目信任、全局偏好和 MCP 设置在各账号间同步。切换、启动或登录账号时检查共享链接，发现断开会修复；Claude Code 清理掉空的共享目录后，CCBar 会立即重建。切换时，Desktop Code 的本地会话列表和计划任务会带到新账号，已删除的不会重新出现；Chat/Cowork 的云端记录显示所选账号自己的内容。已经打开的 CLI 终端仍使用打开时的账号。
 
 Claude CLI 安装步骤见 [官方安装页面](https://code.claude.com/docs/en/setup)。在终端运行 `claude --version` 可确认安装成功。在同一工作目录运行 `claude --resume`，可以接着其他账号的会话继续。
 
@@ -74,7 +74,11 @@ Claude CLI 安装步骤见 [官方安装页面](https://code.claude.com/docs/en/
 
 ## 数据与常见问题
 
-CCBar 的设置、数据库和运行日志保存在 `%LOCALAPPDATA%\CCBar`。设置中的「打开数据目录」可以直接进入该位置。
+CCBar 的设置、账号、数据库和运行日志保存在 `%LOCALAPPDATA%\CCBar`，移动或替换 EXE 不影响这些数据。设置中的「打开数据目录」可以直接进入该位置。
+
+统计数据库会保留源日志已被清理的历史记录，这部分记录无法通过重新扫描恢复，换电脑时请复制整个数据目录。从 0.1.5 或更早版本升级时，先运行一次 [0.1.8](https://github.com/Mag1cFall/cc-bar/releases/tag/v0.1.8) 转换数据库；直接打开较新版本会给出提示，原数据保持不变。
+
+彻底移除 CCBar 时，先把 Claude Desktop 切回需要保留的账号并关闭「登录时启动」，退出后删除 EXE 与数据目录。使用过多账号切换的，再删除用户环境变量 `CLAUDE_CONFIG_DIR`；各账号的 CLI 登录保存在数据目录中，删除后需在 Claude Code 中重新登录。
 
 | 看到的情况 | 处理方式 |
 | --- | --- |
@@ -85,6 +89,7 @@ CCBar 的设置、数据库和运行日志保存在 `%LOCALAPPDATA%\CCBar`。设
 | 只开系统代理，没开 TUN | CCBar 跟随 Windows 代理和例外规则。切换后可点击刷新，或等下一次网络检查自动刷新额度（约 30 秒） |
 | 切换后旧终端仍使用原账号 | 新开终端，或在账号页面点击「启动」 |
 | 长会话前面的命令或子代理不显示 | Desktop 重启后只加载每个会话最后 50 MB 的记录 |
+| 提示需要 WebView2 | 点击「确定」安装，或从 [微软官方地址](https://go.microsoft.com/fwlink/p/?LinkId=2124703) 手动安装后重新打开 |
 | 需要反馈问题 | 提供系统与应用版本、复现步骤，以及设置页导出的诊断包 |
 
 对应协议的 `HTTPS_PROXY` 或 `HTTP_PROXY` 优先于系统代理，`NO_PROXY` 指定的地址和本机回环地址始终直连。
@@ -108,13 +113,12 @@ New-Item -ItemType Directory -Path dist -Force
 $env:CGO_ENABLED = '0'
 $env:GOOS = 'windows'
 $env:GOARCH = 'amd64'
-Invoke-WebRequest -Uri 'https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/0b89c3a3-0043-4746-b39e-65830da7744d/Microsoft.WebView2.FixedVersionRuntime.154.0.4258.53.x64.cab' -OutFile internal/browser/runtime.cab
 go build -trimpath -tags production -ldflags '-s -w -H windowsgui' -o dist/CCBar.exe ./cmd/ccbar
 ```
 
-产物为 `dist/CCBar.exe`，前端和固定版运行库已内嵌。运行库采用微软官方 Fixed Version 154.0.4258.53；其他架构的运行库可从 [Microsoft 官方下载页](https://developer.microsoft.com/microsoft-edge/webview2/) 获取。
+产物为 `dist/CCBar.exe`，前端已内嵌。
 
-构建 ARM64 时，将对应 ARM64 CAB 保存为 `internal/browser/runtime.cab`，资源生成参数使用 `-arch arm64 -out cmd/ccbar/rsrc_windows_arm64.syso`，设置 `$env:GOARCH = 'arm64'`，输出文件使用 `dist/CCBar-arm64.exe`。
+构建 ARM64 时，资源生成参数使用 `-arch arm64 -out cmd/ccbar/rsrc_windows_arm64.syso`，设置 `$env:GOARCH = 'arm64'`，输出文件使用 `dist/CCBar-arm64.exe`。
 
 `windows.manifest` 提供权限与 DPI 设置，`version.json` 提供文件版本和名称，二者在生成 EXE 资源时使用。
 
@@ -161,23 +165,19 @@ cc-bar/
 │   ├── desktop/                  原生桌面窗口与托盘
 │   │   ├── desktop.go            主窗口、托盘弹窗与悬浮窗
 │   │   ├── platform_windows.go   登录启动、系统事件与目录打开
-│   │   ├── startup_windows.go    原生启动提示与错误显示
+│   │   ├── startup_windows.go    原生提示与错误显示
+│   │   ├── webview2_windows.go   WebView2 运行时检测与安装
 │   │   ├── desktop_test.go        启动方式检查
 │   │   ├── icon.go               内嵌应用图标
 │   │   └── assets/
 │   │       └── icon.png          应用图标源文件
-│   ├── browser/                  随包界面运行库
-│   │   ├── runtime.go            固定运行库版本与官方来源
-│   │   ├── runtime_windows.go    内嵌运行库释放与复用
-│   │   ├── runtime_windows_test.go 离线释放与并发复用检查
-│   │   └── runtime.cab           对应架构的微软 Fixed Version 包
 │   ├── accounts/                 多账号与共享会话
 │   │   ├── store.go              账号存储、登录状态与额度刷新
 │   │   ├── types.go              Claude 与 Codex 账号类型
 │   │   ├── cli.go                Claude 账号切换与终端启动
 │   │   ├── oauth.go              浏览器回调、原生登录与进度
 │   │   ├── desktop.go            Claude Desktop Code 登录导入
-│   │   ├── desktop_history.go    Desktop Code 本地会话同步
+│   │   ├── desktop_history.go    Desktop Code 本地会话与计划任务同步
 │   │   ├── desktop_switch.go     Desktop 完整登录保存与切换
 │   │   ├── desktop_session_windows.go 原生安装发现与会话文件
 │   │   ├── platform_windows.go   PowerShell 入口、环境变量与目录联接
@@ -202,6 +202,7 @@ cc-bar/
 │   │   ├── cycles.go             周期边界、重置与账号使用区间
 │   │   └── history_test.go       历史与周期检查
 │   ├── usage/                    会话日志与用量数据库
+│   │   ├── schema.go             数据库结构与版本检查
 │   │   ├── store.go              SQLite 数据库与索引
 │   │   ├── scan.go               日志发现与增量扫描
 │   │   ├── parse.go              Codex、Claude 与 OpenCode 日志解析

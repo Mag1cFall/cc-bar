@@ -2,6 +2,8 @@ package app
 
 import (
 	"encoding/json"
+	"io"
+	"log/slog"
 	"testing"
 
 	"github.com/Mag1cFall/cc-bar/internal/model"
@@ -28,5 +30,24 @@ func TestSavedSettings(t *testing.T) {
 	copy.UsageVisibility[model.UsagePi] = false
 	if !settings.UsageVisibility[model.UsagePi] {
 		t.Fatal("设置快照改变了原始值")
+	}
+}
+
+// TestHudPosition 验证用旧快照保存设置时保留悬浮窗的最新位置
+func TestHudPosition(t *testing.T) {
+	service, err := New(t.TempDir(), t.TempDir(), "0.0.0", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Stop()
+	stale := cloneSettings(service.settings)
+	if err := service.SetHudPosition(120, 240); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.SaveSettings(stale); err != nil {
+		t.Fatal(err)
+	}
+	if saved := service.settings; saved.HudLeft == nil || saved.HudTop == nil || *saved.HudLeft != 120 || *saved.HudTop != 240 {
+		t.Fatalf("悬浮窗位置丢失: %v %v", saved.HudLeft, saved.HudTop)
 	}
 }

@@ -91,7 +91,7 @@ func (store *Store) prunePartialClaude() error {
 	complete := make([]ClaudeProfile, 0, len(store.claude))
 	resetDefault := false
 	for _, profile := range store.claude {
-		if store.HasDesktopSession(profile) {
+		if store.savedDesktopSession(profile) {
 			complete = append(complete, profile)
 			continue
 		}

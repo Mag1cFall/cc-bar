@@ -185,6 +185,11 @@ func (store *Store) switchDesktop(attempt *loginAttempt, profile ClaudeProfile) 
 	if err := syncDesktopCodeHistory(desktop.Directory, profile, store.ListClaude()); err != nil {
 		return err
 	}
+	if previous != nil && previous.ID != profile.ID {
+		if err := store.syncDesktopTasks(desktop.Directory, *previous, profile); err != nil {
+			return err
+		}
+	}
 	if err := desktop.launch(); err != nil {
 		return err
 	}
@@ -202,13 +207,19 @@ func (store *Store) switchDesktop(attempt *loginAttempt, profile ClaudeProfile) 
 	return err
 }
 
-// HasDesktopSession 检查保存的 Desktop 会话是否完整
+// HasDesktopSession 检查保存的 Desktop 会话是否完整且未到期
 func (store *Store) HasDesktopSession(profile ClaudeProfile) bool {
+	credential, err := store.readClaude(profile)
+	return err == nil && hasCompleteCodeLogin(credential) && store.savedDesktopSession(profile)
+}
+
+// savedDesktopSession 检查网页与 Code 登录是否都已保存，包括已到期的登录
+func (store *Store) savedDesktopSession(profile ClaudeProfile) bool {
 	if !profile.DesktopSaved || desktopIdentity(store.desktopSession(profile)) != profile.AccountUUID {
 		return false
 	}
 	credential, err := store.readClaude(profile)
-	if err != nil || !hasCompleteCodeLogin(credential) || credential.AccountUUID != profile.AccountUUID {
+	if err != nil || !hasCodeLogin(credential) || credential.AccountUUID != profile.AccountUUID {
 		return false
 	}
 	return desktopWebSession(store.desktopSession(profile))
